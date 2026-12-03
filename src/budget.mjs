@@ -1,5 +1,6 @@
 // Aggregation of runs and budget evaluation (pure, no I/O).
 
+import { CASE_ORDER as ORDERED_CASES } from "./cases.mjs";
 import { max, median, releaseSeconds } from "./stats.mjs";
 
 /** Approved defaults (owner, 2026-11-19). MB, except spikeReleaseSeconds. */
@@ -13,7 +14,7 @@ export const DEFAULT_BUDGETS = Object.freeze({
 });
 
 export const BUDGET_KEYS = Object.keys(DEFAULT_BUDGETS);
-export const CASE_ORDER = ["fresh", "long", "long2x"];
+export const CASE_ORDER = ORDERED_CASES;
 
 /** RSS noise allowance when judging a spike against the candidate's own steady level. */
 const RELEASE_NOISE_MB = 5;
@@ -331,19 +332,24 @@ export function evaluate(m, opts) {
       cand.steadyMb === null || van.steadyMb === null
         ? null
         : cand.steadyMb - van.steadyMb;
-    if (c === "fresh" || c === "long") {
+    if (c === "fresh" || c === "long" || c === "rewound" || c === "compacted") {
       // A run that never settles is not a passing number: FAIL with the reason.
       // A settled candidate needs a settled, quiet vanilla to be judged: no
-      // baseline or a baseline noisier than the budget is INCONCLUSIVE.
+      // baseline or a baseline noisier than the budget is INCONCLUSIVE. The
+      // steady budget is checked at the 1x size of each session shape; the 2x
+      // cases are judged by their growth analogue instead of being reported
+      // twice. Ids stay stable for the original fresh/long checks.
       const noise = spreadNote(van, budgets[steadyKey], "vanilla");
       const note = !cand.settled
         ? "candidate never settled (no 10 s window with total-RSS range < 5 MB within the settle cap)"
         : !van.settled
           ? "vanilla never settled: no steady baseline"
           : (noise ?? undefined);
+      const steadyId =
+        c === "fresh" || c === "long" ? steadyKey : `${steadyKey}:${c}`;
       push(
         {
-          id: steadyKey,
+          id: steadyId,
           key: steadyKey,
           case: c,
           label: `steady added RSS, ${c}`,
@@ -570,65 +576,95 @@ export function evaluate(m, opts) {
     }
   }
 
-  const a1 = aggregates.long;
-  const a2 = aggregates.long2x;
-  if (a1?.vanilla && a1.candidate && a2?.vanilla && a2.candidate) {
-    const settled = a1.candidate.settled && a2.candidate.settled;
-    const d1 =
-      a1.candidate.steadyMb !== null && a1.vanilla.steadyMb !== null
-        ? a1.candidate.steadyMb - a1.vanilla.steadyMb
-        : null;
-    const d2 =
-      a2.candidate.steadyMb !== null && a2.vanilla.steadyMb !== null
-        ? a2.candidate.steadyMb - a2.vanilla.steadyMb
-        : null;
-    const vanSettled = a1.vanilla.settled && a2.vanilla.settled;
-    const noise =
-      spreadNote(a1.vanilla, budgets.growth2x, "vanilla (long)") ??
-      spreadNote(a2.vanilla, budgets.growth2x, "vanilla (long2x)");
-    push(
-      {
-        id: "growth2x",
-        key: "growth2x",
-        case: "long2x",
-        label: "growth with session size (delta long2x minus delta long)",
-        value: d1 !== null && d2 !== null ? d2 - d1 : null,
-        limit: budgets.growth2x,
-        unit: "MB",
-        note: !settled
-          ? "candidate never settled on a long case"
-          : !vanSettled
-            ? "vanilla never settled on a long case: no baseline"
-            : (noise ?? undefined),
-        detail: {
-          deltaLong: d1,
-          deltaLong2x: d2,
-          vanillaSpreadLong: a1.vanilla.steadySpreadMb,
-          vanillaSpreadLong2x: a2.vanilla.steadySpreadMb,
+  /**
+   * The growth analogue of a 1x/2x session pair. Both pairs deliberately use
+   * the same approved growth2x budget: linear-in-the-session memory costs the
+   * user the same whether the bytes are a plain branch or abandoned rewind
+   * work, and a single waiver key keeps the original config schema stable.
+   * @param {string} one @param {string} two @param {string} id @param {string} label
+   */
+  const growthPair = (one, two, id, label) => {
+    const a1 = aggregates[one];
+    const a2 = aggregates[two];
+    if (a1?.vanilla && a1.candidate && a2?.vanilla && a2.candidate) {
+      const settled = a1.candidate.settled && a2.candidate.settled;
+      const d1 =
+        a1.candidate.steadyMb !== null && a1.vanilla.steadyMb !== null
+          ? a1.candidate.steadyMb - a1.vanilla.steadyMb
+          : null;
+      const d2 =
+        a2.candidate.steadyMb !== null && a2.vanilla.steadyMb !== null
+          ? a2.candidate.steadyMb - a2.vanilla.steadyMb
+          : null;
+      const vanSettled = a1.vanilla.settled && a2.vanilla.settled;
+      const noise =
+        spreadNote(a1.vanilla, budgets.growth2x, `vanilla (${one})`) ??
+        spreadNote(a2.vanilla, budgets.growth2x, `vanilla (${two})`);
+      push(
+        {
+          id,
+          key: "growth2x",
+          case: two,
+          label,
+          value: d1 !== null && d2 !== null ? d2 - d1 : null,
+          limit: budgets.growth2x,
+          unit: "MB",
+          note: !settled
+            ? `candidate never settled on a ${one} case`
+            : !vanSettled
+              ? `vanilla never settled on a ${one} case: no baseline`
+              : (noise ?? undefined),
+          detail: {
+            delta1x: d1,
+            delta2x: d2,
+            vanillaSpread1x: a1.vanilla.steadySpreadMb,
+            vanillaSpread2x: a2.vanilla.steadySpreadMb,
+            // Backwards-compatible names for the original long/long2x check.
+            ...(one === "long"
+              ? {
+                  deltaLong: d1,
+                  deltaLong2x: d2,
+                  vanillaSpreadLong: a1.vanilla.steadySpreadMb,
+                  vanillaSpreadLong2x: a2.vanilla.steadySpreadMb,
+                }
+              : {}),
+          },
         },
-      },
-      !settled
-        ? false
-        : !vanSettled || noise !== null
-          ? "inconclusive"
-          : d1 !== null && d2 !== null && d2 - d1 <= budgets.growth2x,
-    );
-  } else if (m.long || m.long2x) {
-    push(
-      {
-        id: "growth2x",
-        key: "growth2x",
-        case: "long2x",
-        label: "growth with session size (delta long2x minus delta long)",
-        value: null,
-        limit: budgets.growth2x,
-        unit: "MB",
-        note: "needs both cases long and long2x",
-        detail: {},
-      },
-      null,
-    );
-  }
+        !settled
+          ? false
+          : !vanSettled || noise !== null
+            ? "inconclusive"
+            : d1 !== null && d2 !== null && d2 - d1 <= budgets.growth2x,
+      );
+    } else if (m[one] || m[two]) {
+      push(
+        {
+          id,
+          key: "growth2x",
+          case: two,
+          label,
+          value: null,
+          limit: budgets.growth2x,
+          unit: "MB",
+          note: `needs both cases ${one} and ${two}`,
+          detail: {},
+        },
+        null,
+      );
+    }
+  };
+  growthPair(
+    "long",
+    "long2x",
+    "growth2x",
+    "growth with session size (delta long2x minus delta long)",
+  );
+  growthPair(
+    "rewound",
+    "rewound2x",
+    "growthRewound2x",
+    "growth with rewound session size (delta rewound2x minus delta rewound)",
+  );
 
   const ok = checks.every(
     (c) =>

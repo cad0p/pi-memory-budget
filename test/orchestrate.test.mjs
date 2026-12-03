@@ -62,7 +62,7 @@ test("runBudget: matrix order, per-run fixture copies, setup hook env, vanilla/c
         assert.ok(!copies.has(spec.sessionFile), "a fresh copy per run");
         copies.add(spec.sessionFile);
         assert.ok(
-          !spec.sessionFile.includes("session-v1-"),
+          !spec.sessionFile.includes("session-v"),
           "never the cached fixture itself",
         );
       }
@@ -181,6 +181,93 @@ test("runBudget: --no-gc drops the harness and the flag from every measure spec"
   assert.equal(result.meta.gc, false);
 });
 
+test("runBudget: pi-vs-pi needs no extension and wires baseline/candidate pi commands", async () => {
+  const o = resolveOptions(
+    parseRunArgs([
+      "--baseline-pi",
+      "sh",
+      "--candidate-pi",
+      process.execPath,
+      "--cases",
+      "fresh",
+      "--runs",
+      "1",
+      "--window",
+      "2",
+      "--fixtures-dir",
+      path.join(dir, "fx-pi"),
+      "--cwd",
+      dir,
+    ]),
+    dir,
+  );
+  /** @type {string[]} */
+  const seen = [];
+  const result = await runBudget(o, {
+    measure: async (spec) => {
+      seen.push(
+        `${spec.pi.command}:${spec.extensions.length === 0 ? "noext" : "ext"}`,
+      );
+      return fakeRun(() => (spec.pi.command === "sh" ? 100 : 110));
+    },
+  });
+  assert.deepEqual(seen, [`sh:noext`, `${process.execPath}:noext`]);
+  assert.equal(result.meta.pi.comparison, true);
+  assert.equal(result.meta.pi.same, false);
+  assert.equal(result.meta.pi.reference.command, "sh");
+  assert.equal(result.meta.pi.candidate.command, process.execPath);
+  assert.equal(result.measurements.fresh.vanilla.length, 1);
+  assert.equal(result.measurements.fresh.candidate.length, 1);
+  assert.equal(
+    result.result.checks.find((c) => c.id === "steadyFresh")?.value,
+    10,
+  );
+});
+
+test("runBudget: shape-specific cases use their fixture shapes, sizes and cache keys; --shape reshapes long only", async () => {
+  const fx = path.join(dir, "fx-shapes");
+  const o = resolveOptions(
+    parseRunArgs([
+      "--extension",
+      "/c.ts",
+      "--cases",
+      "long,rewound,rewound2x,compacted",
+      "--shape",
+      "compacted",
+      "--session-mb",
+      "1",
+      "--runs",
+      "1",
+      "--window",
+      "2",
+      "--fixtures-dir",
+      fx,
+      "--cwd",
+      dir,
+      "--pi",
+      process.execPath,
+    ]),
+    dir,
+  );
+  const result = await runBudget(o, {
+    measure: async (spec) => {
+      if (spec.sessionFile)
+        assert.ok(fs.statSync(spec.sessionFile).size >= 1024 * 1024);
+      return fakeRun(() => 120);
+    },
+  });
+  assert.equal(result.meta.fixtures.long.shape, "compacted");
+  assert.equal(result.meta.fixtures.rewound.shape, "rewound");
+  assert.equal(result.meta.fixtures.rewound2x.shape, "rewound");
+  assert.equal(result.meta.fixtures.compacted.shape, "compacted");
+  assert.equal(result.meta.fixtures.rewound.targetMb, 1);
+  assert.equal(result.meta.fixtures.rewound2x.targetMb, 2);
+  const names = fs.readdirSync(fx).filter((f) => f.endsWith(".jsonl"));
+  assert.ok(names.some((f) => f.includes("-compacted-seed1-1mb")));
+  assert.ok(names.some((f) => f.includes("-rewound-seed1-1mb")));
+  assert.ok(names.some((f) => f.includes("-rewound-seed1-2mb")));
+});
+
 test("cli main: usage errors exit 2, help exits 0, fixture subcommand writes a file", async () => {
   const w = process.stdout.write.bind(process.stdout);
   const e = process.stderr.write.bind(process.stderr);
@@ -210,5 +297,5 @@ test("cli main: usage errors exit 2, help exits 0, fixture subcommand writes a f
     process.stdout.write = w;
     process.stderr.write = e;
   }
-  assert.match(out.join(""), /pi-memory-budget run --extension/);
+  assert.match(out.join(""), /pi-memory-budget run \[--extension <path>\]/);
 });

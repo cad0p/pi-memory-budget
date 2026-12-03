@@ -36,9 +36,14 @@ export async function main(argv) {
         return 0;
       }
       fs.mkdirSync(path.dirname(path.resolve(a.out)), { recursive: true });
-      const st = writeFixture(a.out, { mb: a.mb, seed: a.seed, cwd: a.cwd });
+      const st = writeFixture(a.out, {
+        mb: a.mb,
+        seed: a.seed,
+        shape: a.shape,
+        cwd: a.cwd,
+      });
       process.stdout.write(
-        `${a.out}: ${(st.bytes / 1048576).toFixed(1)} MiB, ${st.entries} entries, ${st.branches} branch points\n`,
+        `${a.out}: ${(st.bytes / 1048576).toFixed(1)} MiB, ${st.entries} entries, ${st.branches} branch points, shape ${st.shape}, active branch ${(st.activeBranchBytes / 1048576).toFixed(2)} MiB of ${(st.bytes / 1048576).toFixed(2)} MiB (${(st.activeBranchRatio * 100).toFixed(1)}%)\n`,
       );
       return 0;
     }

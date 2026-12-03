@@ -6,7 +6,7 @@ Extensions are loaded in-process, so whatever an extension allocates is added to
 
 ## How it measures
 
-For every case it starts `pi --mode rpc -ne -ns -np --no-themes --no-mcp -nc -e <extension>…` (the candidate) and the same command without `-e` (vanilla, same pi, same cwd, same env), one process at a time, and samples RSS every 200 ms for at least a minimum window (default 30 s). The isolation flags are always passed so that the only difference between the two is the extension under test: no skills, prompt templates, themes, MCP servers or context files.
+For every case it starts `pi --mode rpc -ne -ns -np --no-themes --no-mcp -nc -e <extension>…` (the candidate) and the same command without `-e` (vanilla, same pi by default, same cwd, same env), one process at a time, and samples RSS every 200 ms for at least a minimum window (default 30 s). The isolation flags are always passed so that the only difference between the two is the extension under test: no skills, prompt templates, themes, MCP servers or context files. `--baseline-pi` and `--candidate-pi` can instead make the vanilla and candidate configurations two different pi builds; with no `--extension` at all this is a pi-versus-pi comparison for core changes.
 
 A run first **waits for quiescence**, but never before `--settle-min` (default 30 s) has passed — pi does small amounts of work in its first half minute, and the GC harness has forced full GCs by then, identically in every configuration. Quiescence means the first point at which the trailing 10 s of total RSS has a range under 5 MB, capped by `--settle-max` (default 120 s). If the process never settles, steady is reported as *not settled* and the steady check fails with that reason. The run keeps sampling until the release after the peak is observable (peak + `spikeReleaseSeconds`, bounded), so a release is never failed just because the window ended:
 
@@ -25,13 +25,26 @@ A run first **waits for quiescence**, but never before `--settle-min` (default 3
 
 Cases:
 
-| Case | Session |
-|---|---|
-| `fresh` | `--no-session` |
-| `long` | synthetic session of `--session-mb` MiB (default 200) |
-| `long2x` | synthetic session of twice that size |
+| Case | Session | In the default set? |
+|---|---|---|
+| `fresh` | `--no-session` | yes |
+| `long` | synthetic `default`-shape session of `--session-mb` MiB (default 200) | yes |
+| `long2x` | the same shape at twice that size | yes |
+| `rewound` | navigate_tree-shaped session of `--session-mb` MiB | opt-in |
+| `rewound2x` | rewound shape at twice that size | opt-in |
+| `compacted` | compaction-heavy session of `--session-mb` MiB | opt-in |
 
-The long sessions are generated, never copied from real sessions: deterministic for a seed and size, in pi's session format v3 (user and assistant messages with thinking blocks, tool calls and tool results from a few bytes to about 50 KB, branches, custom entries, labels). They are cached under `--fixtures-dir` (default `<tmpdir>/pi-memory-budget`) and copied for every run, because pi may write to them. `pi-memory-budget fixture --mb 200 --out f.jsonl --seed 1` writes one by hand.
+The default set stays `fresh,long,long2x`: each additional session case costs `runs x configurations x window` wall time (3 x 2 x 30 s = 3 minutes with the defaults), so the rewind/compaction shapes are explicit opt-ins rather than a silent 100% CI-time increase for consumers that do not walk session trees.
+
+The sessions are generated, never copied from real sessions: deterministic for a seed, size and shape, in pi's session format v3 (user and assistant messages with thinking blocks, tool calls and tool results from a few bytes to about 50 KB, branches, custom entries, labels). They are cached under `--fixtures-dir` (default `<tmpdir>/pi-memory-budget`) with the shape in the cache key, and copied for every run, because pi may write to them. `pi-memory-budget fixture --mb 200 --out f.jsonl --seed 1 --shape rewound` writes one by hand and reports total bytes versus final-active-branch bytes.
+
+Shapes:
+
+- `default`: the original mostly linear conversation, with rare plain branches and rare compactions. It is a control, not a model of a rewind-heavy pi session.
+- `rewound`: navigate_tree-style `anchor:<name>` labels, work segments around 0.75-1 MiB, then a `branch_summary` parented on the anchor whose `fromId` is the abandoned leaf. Almost every work segment is off the final leaf-to-root branch; the active branch is the small anchor/summary chain plus a small final tail, about 1-2% of file bytes at realistic sizes.
+- `compacted`: a linear session with many `compaction` entries on the active path. The final compaction is near the end and its `firstKeptEntryId` is near the tip, so most file bytes are before the compaction-aware context.
+
+`--shape <default|rewound|compacted>` reshapes the generic `long`/`long2x` fixtures for experiments. The shape-specific `rewound`, `rewound2x` and `compacted` cases always use their own shape, so several shapes can be measured side by side in one `--cases` list.
 
 ## Budgets
 
@@ -40,8 +53,8 @@ Approved defaults; all in MB except the release time. Every value is "candidate 
 | Budget | Default | Check |
 |---|---:|---|
 | `steadyFresh` | 20 | steady, fresh |
-| `steadyLong` | 20 | steady, long |
-| `growth2x` | 5 | delta(long2x) - delta(long): growth proportional to the session size |
+| `steadyLong` | 20 | steady, long (and steady rewound/compacted when those 1x cases are selected) |
+| `growth2x` | 5 | delta(long2x) - delta(long), and delta(rewound2x) - delta(rewound) when selected: growth proportional to the session size |
 | `spike` | 100 | max RSS of the candidate minus vanilla steady, every case |
 | `spikeReleaseSeconds` | 30 | seconds from the peak until the delta is back under the steady budget for 3 consecutive samples; the run extends past the window to observe it. If it still cannot be observed (process died, caps), the check is INCONCLUSIVE — a distinct non-zero verdict, never a plain FAIL |
 | `regression` | 5 | candidate minus a baseline build (`--baseline-extension`), every case, only when given |
@@ -73,14 +86,31 @@ pi is resolved from `--pi <cmd>`, then `node_modules/.bin/pi` of `--cwd`, then `
 | `--settle-min <s>` | no settle before this time; the GC harness has collected by then (default 30) |
 | `--window <s>` | minimum window per run (default 30), `--steady-seconds` (default 10), `--settle-max` (default 120) |
 | `--session-mb <n>` | long session size in MiB (default 200) |
-| `--cases <list>` | `fresh,long,long2x` subset |
+| `--cases <list>` | subset of `fresh,long,long2x,rewound,rewound2x,compacted` (default `fresh,long,long2x`) |
 | `--seed <n>` | fixture seed (default 1) |
+| `--shape <shape>` | `default`, `rewound` or `compacted` fixture shape for the generic `long`/`long2x` cases |
 | `--pi <cmd>`, `--pi-arg <arg>` | pi command and extra arguments for every process |
+| `--baseline-pi <cmd>` | pi command for the vanilla reference and baseline-extension configuration (default: `--pi` resolution) |
+| `--candidate-pi <cmd>` | pi command for the candidate configuration (default: `--pi` resolution) |
 | `--no-gc` | do not start pi with `--expose-gc` and the GC harness (comparison runs, non-node pi) |
 | `--report <md>`, `--json <json>` | outputs |
 | `--fixtures-dir <dir>` | fixture cache |
 
 A single run needs about `runs x cases x configurations x window` seconds (defaults: 3 x 3 x 2 x 30 s = 9 min). Never more than one pi process runs at a time, and every pi process (and its children) is killed on exit, SIGINT and errors.
+
+### pi-vs-pi
+
+Pass `--baseline-pi` and/or `--candidate-pi` without `--extension` to compare two pi builds with no extension loaded, for example a stock build against a core patch:
+
+```bash
+pi-memory-budget run \
+  --baseline-pi "node /builds/pi-stock/dist/bundle/cli.js" \
+  --candidate-pi "node /builds/pi-lazy-session/dist/bundle/cli.js" \
+  --cases rewound,rewound2x --session-mb 100 \
+  --report pi-vs-pi.md --json pi-vs-pi.json
+```
+
+The omitted side falls back to the normal `--pi` resolution. *Vanilla* is the baseline/reference build and *Candidate* the build under test; the same steady, spike, release and growth checks apply, and the vanilla absolute numbers stay in the report. `meta.pi` in JSON names both commands and versions. If `--baseline-extension` is combined with different pi builds it runs on the reference pi, so that regression number intentionally includes any pi-build difference; for extension-only regression work keep one pi version, as before.
 
 ### budget.json
 
@@ -94,7 +124,7 @@ A single run needs about `runs x cases x configurations x window` seconds (defau
 }
 ```
 
-- Relative paths resolve against the config file; CLI options override the file.
+- Relative paths resolve against the config file; CLI options override the file. Config keys also cover `shape`, `baselinePi` and `candidatePi` with the same meaning as the CLI options.
 - `setup` (a command, or case name or `*` mapped to a command) runs with `sh -c` in `--cwd` before every pi process, with `PMB_CASE`, `PMB_CONFIG` (vanilla, candidate, baseline), `PMB_RUN` and `PMB_SESSION_FILE` in its environment.
 - A **waiver** marks a budget as justified. It needs a non-empty reason and is reported as `WAIVED (would FAIL): <reason>` with the measured value, never skipped silently. Raising a limit in `budgets` is the other option; a waiver keeps the original limit visible.
 
@@ -115,8 +145,9 @@ A single run needs about `runs x cases x configurations x window` seconds (defau
 - *Vanilla* and *Candidate* are medians in MB (steady for the steady check, candidate max for the spike) **in the metric the checks used**, which the paragraph above the tables names: deduplicated RSS on Linux, summed RSS where that is all the platform can measure (and then the checks are report-only). *Delta* is what the extension adds.
 - A second table per case lists steady, **steady summed** (the same window on summed RSS), the run-to-run steady spread, spike, **spike summed**, released, children steady, the max ping gap, the steady **RssAnon/RssFile/RssShmem** breakdown with its own **anon/file/shmem spread**, and post-GC **heapUsed/heapTotal/external/arrayBuffers** from the GC harness. All of it is diagnostic. The gap between *steady* and *steady summed* is the shared file-backed memory the tree maps once: a large *children* value with a small gap means the child is mostly mapping what pi already maps, and a large gap with *children* near zero would mean the dedupe is over-merging (it should not happen: anonymous memory is never deduplicated).
 - A large vanilla *spread* explains an INCONCLUSIVE verdict, and the breakdown says where it lives. Spread in **RssAnon** with a flat heapTotal is allocator retention or a genuine allocation difference; spread in **RssFile** is this machine's page cache (the session file and shared libraries) moving under host I/O pressure, not the measured process's retention — the note on the affected check says which, by comparing the anon spread against the budget.
-- *Growth with session size* compares the long and long2x deltas. A FAIL means the extension's memory scales with the session: fix it, or justify it in the PR.
-- JSON (`schema: pi-memory-budget/1`) has the same checks plus aggregates and the raw RSS samples of every run (`[t seconds, rss MB, children MB, anon MB, file MB, shmem MB, dedup MB]`: summed RSS first, the deduplicated total last; the breakdown and the deduplicated total are null where the platform cannot read them). `meta.metric` is `dedup` or `rss`, `meta.reportOnly` says whether the checks decided anything, and every run carries `steadyMb`/`spikeMb` in that metric plus `summedSteadyMb`/`summedSpikeMb`.
+- Every session case also prints `MB retained per MB of session (vanilla)`: vanilla steady divided by the generated fixture size. It is informational, never a budget, and is the quickest way to see pi-core scaling (for example a rewind-heavy file retained almost in full versus a lazily loaded one).
+- *Growth with session size* compares the long and long2x deltas. When rewound and rewound2x are selected, a second row makes the same comparison for the rewound shape under the same `growth2x` budget. A FAIL means the extension's memory scales with the session: fix it, or justify it in the PR.
+- JSON (`schema: pi-memory-budget/1`) has the same checks plus aggregates and the raw RSS samples of every run (`[t seconds, rss MB, children MB, anon MB, file MB, shmem MB, dedup MB]`: summed RSS first, the deduplicated total last; the breakdown and the deduplicated total are null where the platform cannot read them). `meta.metric` is `dedup` or `rss`, `meta.reportOnly` says whether the checks decided anything, `meta.fixtures` records each fixture's shape, target size and actual bytes, `meta.pi` records the reference/candidate pi commands and versions, and every run carries `steadyMb`/`spikeMb` in that metric plus `summedSteadyMb`/`summedSpikeMb`.
 
 ### macOS is report-only
 

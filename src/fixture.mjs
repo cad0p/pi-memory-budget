@@ -6,7 +6,12 @@ import fs from "node:fs";
 import path from "node:path";
 
 const MB = 1024 * 1024;
-export const FIXTURE_FORMAT = 1;
+export const FIXTURE_FORMAT = 2;
+export const FIXTURE_SHAPES = Object.freeze([
+  "default",
+  "rewound",
+  "compacted",
+]);
 
 /** @param {number} seed */
 export function mulberry32(seed) {
@@ -73,7 +78,7 @@ function sentence(r, n) {
 
 /**
  * Pool of pseudo-random text that payloads are sliced from (cheap to generate
- * 200 MB of content from).
+ * hundreds of MB of content from).
  * @param {() => number} r
  */
 function makePool(r) {
@@ -87,29 +92,58 @@ function makePool(r) {
   return parts.join("\n");
 }
 
+/** @param {() => number} r */
+function nextIdLike(r) {
+  let s = "";
+  for (let i = 0; i < 16; i++) s += Math.floor(r() * 16).toString(16);
+  return s;
+}
+
+/**
+ * @typedef {"default" | "rewound" | "compacted"} FixtureShape
+ */
+
 /**
  * @typedef {object} FixtureOptions
  * @property {number} mb target size in MiB
  * @property {number} [seed]
+ * @property {FixtureShape} [shape] tree shape to generate (default: default)
  * @property {string} [cwd] cwd recorded in the session header (default: filesystem root, which always exists)
  */
 
 /**
  * @typedef {object} FixtureStats
- * @property {number} bytes
- * @property {number} entries
+ * @property {number} bytes total file bytes
+ * @property {number} entries entries after the session header
  * @property {number} branches entries whose parent already has a child
  * @property {Record<string, number>} types counts per entry type (messages by role)
+ * @property {FixtureShape} shape generated shape
+ * @property {number} activeBranchBytes bytes of entries on the final leaf-to-root branch (header excluded)
+ * @property {number} activeBranchEntries entries on the final leaf-to-root branch
+ * @property {number} activeBranchRatio activeBranchBytes / bytes
  */
 
 /**
- * Writes a synthetic session file of about `mb` MiB.
- * @param {string} file output path
- * @param {FixtureOptions} opts
- * @returns {FixtureStats}
+ * @param {string} shape
+ * @returns {asserts shape is FixtureShape}
  */
-export function writeFixture(file, opts) {
+export function assertFixtureShape(shape) {
+  if (!FIXTURE_SHAPES.includes(/** @type {FixtureShape} */ (shape))) {
+    throw new Error(
+      `unknown fixture shape "${shape}" (expected ${FIXTURE_SHAPES.join(", ")})`,
+    );
+  }
+}
+
+/**
+ * The shared machinery of a fixture writer: ids, timestamps, tree parentage,
+ * chunked output and the realistic message mix used by every shape.
+ * @param {string} file
+ * @param {Required<Pick<FixtureOptions, "mb">> & FixtureOptions} opts
+ */
+function createWriter(file, opts) {
   const seed = opts.seed ?? 1;
+  const shape = opts.shape ?? "default";
   const targetBytes = Math.round(opts.mb * MB);
   const r = mulberry32(seed);
   const pool = makePool(r);
@@ -139,14 +173,25 @@ export function writeFixture(file, opts) {
     Math.floor(Math.exp(Math.log(lo) + r() * (Math.log(hi) - Math.log(lo))));
 
   const fd = fs.openSync(file, "w");
-  let bytes = 0;
-  let entries = 0;
-  let branches = 0;
-  /** @type {Record<string, number>} */
-  const types = {};
   /** @type {string[]} */
   let chunk = [];
   let chunkBytes = 0;
+  const state = {
+    bytes: 0,
+    entries: 0,
+    branches: 0,
+    /** @type {Record<string, number>} */
+    types: {},
+    /** @type {string | null} */
+    tip: null,
+    /** @type {Map<string, string | null>} */
+    parents: new Map(),
+    /** @type {Map<string, number>} */
+    entryBytes: new Map(),
+  };
+  /** @type {Set<string>} parents that already have a child */
+  const hasChild = new Set();
+
   const flush = () => {
     if (chunk.length) fs.writeSync(fd, chunk.join(""));
     chunk = [];
@@ -158,8 +203,10 @@ export function writeFixture(file, opts) {
     const n = Buffer.byteLength(line);
     chunk.push(line);
     chunkBytes += n;
-    bytes += n;
-    if (kind) types[kind] = (types[kind] ?? 0) + 1;
+    state.bytes += n;
+    if (kind) state.types[kind] = (state.types[kind] ?? 0) + 1;
+    const id = /** @type {{ id?: unknown }} */ (obj).id;
+    if (typeof id === "string") state.entryBytes.set(id, n);
     if (chunkBytes > 4 * MB) flush();
   };
 
@@ -174,8 +221,59 @@ export function writeFixture(file, opts) {
     const d = h();
     return `${a}-${b.slice(0, 4)}-7${b.slice(5, 8)}-a${c.slice(1, 4)}-${c.slice(4)}${d}`;
   };
+  const stamp = () => {
+    clock += 1500 + Math.floor(r() * 6000);
+    return {
+      iso: new Date(baseMs + clock).toISOString(),
+      ms: baseMs + clock,
+    };
+  };
 
-  try {
+  /**
+   * Append an entry. With no explicit parent it continues at the current tip;
+   * with one it branches there and moves the tip to the new entry, exactly like
+   * pi's append-only session tree.
+   * @param {object} body
+   * @param {string} kind
+   * @param {string | null} [parent]
+   * @returns {string} the new entry id
+   */
+  const add = (body, kind, parent) => {
+    const id = nextId();
+    const parentId = parent === undefined ? state.tip : parent;
+    if (parentId !== null && hasChild.has(parentId)) state.branches++;
+    if (parentId !== null) hasChild.add(parentId);
+    state.parents.set(id, parentId);
+    emit({ ...body, id, parentId, timestamp: stamp().iso }, kind);
+    state.entries++;
+    state.tip = id;
+    return id;
+  };
+  /** @param {Record<string, unknown>} body */
+  const message = (body) => ({
+    type: "message",
+    message: { ...body, timestamp: baseMs + clock },
+  });
+  /** @param {number} out */
+  const usage = (out) => {
+    const input = 800 + Math.floor(r() * 40000);
+    return {
+      input,
+      output: out,
+      cacheRead: Math.floor(r() * 90000),
+      cacheWrite: Math.floor(r() * 3000),
+      totalTokens: input + out,
+      cost: {
+        input: 0.003,
+        output: 0.004,
+        cacheRead: 0.001,
+        cacheWrite: 0.002,
+        total: 0.01,
+      },
+    };
+  };
+
+  const setup = () => {
     emit(
       {
         type: "session",
@@ -186,62 +284,6 @@ export function writeFixture(file, opts) {
       },
       "session",
     );
-
-    /** @type {string | null} */
-    /** @type {string | null} */
-    let tip = null;
-    /** @type {string[]} recent user entries usable as branch points */
-    const branchPoints = [];
-    /** @type {Set<string>} parents that already have a child */
-    const hasChild = new Set();
-    /** @type {string[]} */
-    const labelable = [];
-    const stamp = () => {
-      clock += 1500 + Math.floor(r() * 6000);
-      return {
-        iso: new Date(baseMs + clock).toISOString(),
-        ms: baseMs + clock,
-      };
-    };
-    /**
-     * @param {object} body
-     * @param {string} kind
-     * @param {string | null} [parent]
-     */
-    const add = (body, kind, parent) => {
-      const id = nextId();
-      const parentId = parent === undefined ? tip : parent;
-      if (parentId !== null && hasChild.has(parentId)) branches++;
-      if (parentId !== null) hasChild.add(parentId);
-      emit({ ...body, id, parentId, timestamp: stamp().iso }, kind);
-      entries++;
-      tip = id;
-      return id;
-    };
-    /** @param {Record<string, unknown>} body */
-    const message = (body) => ({
-      type: "message",
-      message: { ...body, timestamp: baseMs + clock },
-    });
-    /** @param {number} out */
-    const usage = (out) => {
-      const input = 800 + Math.floor(r() * 40000);
-      return {
-        input,
-        output: out,
-        cacheRead: Math.floor(r() * 90000),
-        cacheWrite: Math.floor(r() * 3000),
-        totalTokens: input + out,
-        cost: {
-          input: 0.003,
-          output: 0.004,
-          cacheRead: 0.001,
-          cacheWrite: 0.002,
-          total: 0.01,
-        },
-      };
-    };
-
     add(
       message({
         role: "system",
@@ -268,220 +310,435 @@ export function writeFixture(file, opts) {
       "thinking_level_change",
     );
     add({ type: "session_info", name: "synthetic session" }, "session_info");
+  };
 
-    let turn = 0;
-    while (bytes < targetBytes) {
-      turn++;
-      // Occasionally continue from an earlier user entry: a branch.
-      /** @type {string | null} */
-      let parent = tip;
-      if (turn > 20 && branchPoints.length > 5 && r() < 0.004) {
-        parent = branchPoints[Math.floor(r() * branchPoints.length)];
-        if (r() < 0.5) {
-          parent = add(
-            {
-              type: "branch_summary",
-              fromId: tip,
-              summary: text(200 + Math.floor(r() * 800)),
-              details: { readFiles: [`src/${word(r)}.ts`], modifiedFiles: [] },
-            },
-            "branch_summary",
-            parent,
-          );
-        }
+  /**
+   * One user turn plus 1-4 assistant steps and their tool results.
+   * @param {string | null} [parent]
+   * @returns {{ userId: string, toolResultIds: string[] }}
+   */
+  const writeTurn = (parent) => {
+    const userId = add(
+      message({ role: "user", content: text(logInt(20, 2500)) }),
+      "message:user",
+      parent,
+    );
+    /** @type {string[]} */
+    const toolResultIds = [];
+    const steps = 1 + Math.floor(r() * 4);
+    for (let s = 0; s < steps; s++) {
+      const nCalls = r() < 0.15 ? 0 : 1 + Math.floor(r() * 3);
+      /** @type {object[]} */
+      const content = [];
+      if (r() < 0.8) {
+        content.push({
+          type: "thinking",
+          thinking: text(logInt(100, 4000)),
+          thinkingSignature: text(120).replace(/\s+/g, ""),
+        });
       }
-      const userId = add(
-        message({ role: "user", content: text(logInt(20, 2500)) }),
-        "message:user",
-        parent,
+      if (r() < 0.7 || nCalls === 0)
+        content.push({ type: "text", text: text(logInt(30, 1800)) });
+      /** @type {{id: string, name: string}[]} */
+      const calls = [];
+      for (let c = 0; c < nCalls; c++) {
+        const tool = TOOLS[Math.floor(r() * TOOLS.length)];
+        const callId = `toolu_${nextIdLike(r)}`;
+        calls.push({ id: callId, name: tool.name });
+        content.push({
+          type: "toolCall",
+          id: callId,
+          name: tool.name,
+          arguments: tool.args(r),
+        });
+      }
+      const out = 50 + Math.floor(r() * 1500);
+      add(
+        message({
+          role: "assistant",
+          content,
+          api: "anthropic-messages",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          thinkingLevel: "medium",
+          usage: usage(out),
+          stopReason: nCalls ? "toolUse" : "stop",
+        }),
+        "message:assistant",
       );
-      branchPoints.push(userId);
-      if (branchPoints.length > 400) branchPoints.splice(0, 100);
-      labelable.push(userId);
-
-      const steps = 1 + Math.floor(r() * 4);
-      for (let s = 0; s < steps; s++) {
-        const nCalls = r() < 0.15 ? 0 : 1 + Math.floor(r() * 3);
-        /** @type {object[]} */
-        const content = [];
-        if (r() < 0.8) {
-          content.push({
-            type: "thinking",
-            thinking: text(logInt(100, 4000)),
-            thinkingSignature: text(120).replace(/\s+/g, ""),
-          });
-        }
-        if (r() < 0.7 || nCalls === 0)
-          content.push({ type: "text", text: text(logInt(30, 1800)) });
-        /** @type {{id: string, name: string}[]} */
-        const calls = [];
-        for (let c = 0; c < nCalls; c++) {
-          const tool = TOOLS[Math.floor(r() * TOOLS.length)];
-          const callId = `toolu_${nextIdLike(r)}`;
-          calls.push({ id: callId, name: tool.name });
-          content.push({
-            type: "toolCall",
-            id: callId,
-            name: tool.name,
-            arguments: tool.args(r),
-          });
-        }
-        const out = 50 + Math.floor(r() * 1500);
-        add(
+      for (const call of calls) {
+        // tiny (tens of bytes) up to ~50 KB, heavy on the small side
+        const size = r() < 0.04 ? logInt(20000, 50000) : logInt(20, 6000);
+        const id = add(
           message({
-            role: "assistant",
-            content,
-            api: "anthropic-messages",
-            provider: "anthropic",
-            model: "claude-sonnet-4-5",
-            thinkingLevel: "medium",
-            usage: usage(out),
-            stopReason: nCalls ? "toolUse" : "stop",
+            role: "toolResult",
+            toolCallId: call.id,
+            toolName: call.name,
+            content: [{ type: "text", text: text(size) }],
+            isError: r() < 0.05,
           }),
-          "message:assistant",
+          "message:toolResult",
         );
-        for (const call of calls) {
-          // tiny (tens of bytes) up to ~50 KB, heavy on the small side
-          const size = r() < 0.04 ? logInt(20000, 50000) : logInt(20, 6000);
-          const id = add(
-            message({
-              role: "toolResult",
-              toolCallId: call.id,
-              toolName: call.name,
-              content: [{ type: "text", text: text(size) }],
-              isError: r() < 0.05,
-            }),
-            "message:toolResult",
-          );
-          if (r() < 0.02) labelable.push(id);
-        }
-        if (nCalls === 0) break;
+        toolResultIds.push(id);
       }
-      if (r() < 0.06) {
-        add(
-          {
-            type: "custom",
-            customType: CUSTOM_TYPES[Math.floor(r() * CUSTOM_TYPES.length)],
-            data: { count: turn, note: text(logInt(10, 300)) },
-          },
-          "custom",
-        );
-      }
-      if (r() < 0.012) {
-        add(
-          {
-            type: "custom_message",
-            customType: "synthetic-injected-context",
-            content: text(logInt(100, 2000)),
-            display: r() < 0.5,
-          },
-          "custom_message",
-        );
-      }
-      if (r() < 0.02) {
-        // usage: model-attributed accounting that is not a message (e.g. cache
-        // warming); hidden from the conversation tree
-        add(
-          {
-            type: "usage",
-            kind: "cache_warm",
-            provider: "anthropic",
-            model: "claude-sonnet-4-5",
-            usage: {
+      if (nCalls === 0) break;
+    }
+    return { userId, toolResultIds };
+  };
+
+  /** @param {number} turn */
+  const writeCustomNoise = (turn) => {
+    if (r() < 0.06) {
+      add(
+        {
+          type: "custom",
+          customType: CUSTOM_TYPES[Math.floor(r() * CUSTOM_TYPES.length)],
+          data: { count: turn, note: text(logInt(10, 300)) },
+        },
+        "custom",
+      );
+    }
+    if (r() < 0.012) {
+      add(
+        {
+          type: "custom_message",
+          customType: "synthetic-injected-context",
+          content: text(logInt(100, 2000)),
+          display: r() < 0.5,
+        },
+        "custom_message",
+      );
+    }
+    if (r() < 0.02) {
+      // usage: model-attributed accounting that is not a message (e.g. cache
+      // warming); hidden from the conversation tree
+      add(
+        {
+          type: "usage",
+          kind: "cache_warm",
+          provider: "anthropic",
+          model: "claude-sonnet-4-5",
+          usage: {
+            input: 0,
+            output: 0,
+            cacheRead: 20000 + Math.floor(r() * 80000),
+            cacheWrite: 0,
+            totalTokens: 0,
+            cost: {
               input: 0,
               output: 0,
-              cacheRead: 20000 + Math.floor(r() * 80000),
+              cacheRead: 0.01,
               cacheWrite: 0,
-              totalTokens: 0,
-              cost: {
-                input: 0,
-                output: 0,
-                cacheRead: 0.01,
-                cacheWrite: 0,
-                total: 0.01,
-              },
+              total: 0.01,
             },
           },
-          "usage",
-        );
-      }
-      if (r() < 0.004) {
-        // compaction: summary + prompt checkpoint; firstKeptEntryId keeps the
-        // tail of the history, like a real long session
-        const kept = branchPoints[Math.max(0, branchPoints.length - 1)];
-        add(
+        },
+        "usage",
+      );
+    }
+  };
+
+  /** @param {string | null} firstKeptEntryId */
+  const writeCompaction = (firstKeptEntryId) => {
+    add(
+      {
+        type: "compaction",
+        summary: text(logInt(500, 4000)),
+        firstKeptEntryId,
+        tokensBefore: 60000 + Math.floor(r() * 100000),
+        systemMessage: {
+          role: "system",
+          content: "",
+          sections: { preamble: text(600) },
+          toolsAdded: [],
+          timestamp: baseMs + clock,
+        },
+        details: {
+          readFiles: [`src/${word(r)}.ts`, `docs/${word(r)}.md`],
+          modifiedFiles: [`src/${word(r)}.ts`],
+        },
+      },
+      "compaction",
+    );
+  };
+
+  /**
+   * A navigate_tree-style anchor. The label entry itself is the branch point of
+   * the next rewind, so the final active path carries the anchor chain.
+   * @param {string} name
+   * @returns {string} label entry id (the anchor branch point)
+   */
+  const writeAnchor = (name) => {
+    const targetId = state.tip;
+    return add({ type: "label", targetId, label: `anchor:${name}` }, "label");
+  };
+
+  const close = () => {
+    flush();
+    fs.closeSync(fd);
+  };
+
+  /** @returns {FixtureStats} */
+  const stats = () => {
+    let activeBranchBytes = 0;
+    let activeBranchEntries = 0;
+    /** @type {string | null} */
+    let cursor = state.tip;
+    const seen = new Set();
+    while (cursor !== null && !seen.has(cursor)) {
+      seen.add(cursor);
+      activeBranchEntries++;
+      activeBranchBytes += state.entryBytes.get(cursor) ?? 0;
+      cursor = state.parents.get(cursor) ?? null;
+    }
+    return {
+      bytes: state.bytes,
+      entries: state.entries,
+      branches: state.branches,
+      types: state.types,
+      shape,
+      activeBranchBytes,
+      activeBranchEntries,
+      activeBranchRatio: state.bytes ? activeBranchBytes / state.bytes : 0,
+    };
+  };
+
+  return {
+    add,
+    close,
+    logInt,
+    message,
+    r,
+    sessionCwd,
+    setup,
+    state,
+    stats,
+    targetBytes,
+    text,
+    writeAnchor,
+    writeCompaction,
+    writeCustomNoise,
+    writeTurn,
+  };
+}
+
+/**
+ * The original shape: a mostly linear conversation with rare plain branches
+ * and rare compactions. It remains the control case, not a model of a real
+ * rewind-heavy pi session.
+ * @param {ReturnType<typeof createWriter>} w
+ */
+function writeDefaultShape(w) {
+  /** @type {string[]} recent user entries usable as branch points */
+  const branchPoints = [];
+  /** @type {string[]} entries a random label can point at */
+  const labelable = [];
+  let turn = 0;
+  while (w.state.bytes < w.targetBytes) {
+    turn++;
+    // Occasionally continue from an earlier user entry: a branch.
+    /** @type {string | null} */
+    let parent = w.state.tip;
+    if (turn > 20 && branchPoints.length > 5 && w.r() < 0.004) {
+      parent = branchPoints[Math.floor(w.r() * branchPoints.length)];
+      if (w.r() < 0.5) {
+        parent = w.add(
           {
-            type: "compaction",
-            summary: text(logInt(500, 4000)),
-            firstKeptEntryId: kept,
-            tokensBefore: 60000 + Math.floor(r() * 100000),
-            systemMessage: {
-              role: "system",
-              content: "",
-              sections: { preamble: text(600) },
-              toolsAdded: [],
-              timestamp: baseMs + clock,
-            },
-            details: {
-              readFiles: [`src/${word(r)}.ts`, `docs/${word(r)}.md`],
-              modifiedFiles: [`src/${word(r)}.ts`],
-            },
+            type: "branch_summary",
+            fromId: w.state.tip,
+            summary: w.text(200 + Math.floor(w.r() * 800)),
+            details: { readFiles: [`src/${word(w.r)}.ts`], modifiedFiles: [] },
           },
-          "compaction",
-        );
-      }
-      if (r() < 0.01) {
-        add(
-          {
-            type: "label",
-            targetId: labelable[Math.floor(r() * labelable.length)],
-            label: `checkpoint-${turn}`,
-          },
-          "label",
+          "branch_summary",
+          parent,
         );
       }
     }
-    flush();
-  } finally {
-    fs.closeSync(fd);
+    const written = w.writeTurn(parent);
+    branchPoints.push(written.userId);
+    if (branchPoints.length > 400) branchPoints.splice(0, 100);
+    labelable.push(written.userId);
+    for (const id of written.toolResultIds) {
+      if (w.r() < 0.02) labelable.push(id);
+    }
+    w.writeCustomNoise(turn);
+    if (w.r() < 0.004) {
+      // compaction: summary + prompt checkpoint; firstKeptEntryId keeps the
+      // tail of the history, like a real long session
+      const kept = branchPoints[Math.max(0, branchPoints.length - 1)];
+      w.writeCompaction(kept);
+    }
+    if (w.r() < 0.01) {
+      w.add(
+        {
+          type: "label",
+          targetId: labelable[Math.floor(w.r() * labelable.length)],
+          label: `checkpoint-${turn}`,
+        },
+        "label",
+      );
+    }
   }
-  return { bytes, entries, branches, types };
-}
-
-/** @param {() => number} r */
-function nextIdLike(r) {
-  let s = "";
-  for (let i = 0; i < 16; i++) s += Math.floor(r() * 16).toString(16);
-  return s;
 }
 
 /**
- * Cache path of a fixture for (seed, mb) under dir.
- * @param {string} dir
- * @param {number} mb
- * @param {number} seed
+ * A rewind-heavy tree: navigate_tree-style anchors, a 0.75-1 MiB work segment
+ * (inside the requested 0.5-1 MiB scale), then a branch summary parented on the
+ * anchor. All but a small final tail of the work is abandoned; the final
+ * leaf-to-root branch is the chain of small anchors and summaries plus that
+ * tail, targeting roughly 1-2% of the file.
+ * @param {ReturnType<typeof createWriter>} w
  */
-export function fixturePath(dir, mb, seed) {
-  return path.join(dir, `session-v${FIXTURE_FORMAT}-seed${seed}-${mb}mb.jsonl`);
+function writeRewoundShape(w) {
+  let rewindIndex = 0;
+  /** @type {string | null} */
+  let anchor = w.writeAnchor(`segment-${rewindIndex}`);
+  let segmentStart = w.state.bytes;
+  let segmentTarget = (0.75 + w.r() * 0.25) * MB;
+  /** @type {string | null} */
+  let firstUserId = null;
+  let turn = 0;
+
+  const rewind = () => {
+    // pi-tree-navigator first records a branch label at the abandoned leaf;
+    // branch_summary.fromId points at that leaf. The summary itself is a child
+    // of the anchor, so everything between anchor and leaf is off the final path.
+    const abandonedLeaf = w.add(
+      {
+        type: "label",
+        targetId: firstUserId ?? anchor,
+        label: `branch:segment-${rewindIndex}`,
+      },
+      "label",
+    );
+    w.add(
+      {
+        type: "branch_summary",
+        fromId: abandonedLeaf,
+        summary: w.text(2500 + Math.floor(w.r() * 3000)),
+        details: {
+          readFiles: [`src/${word(w.r)}.ts`, `docs/${word(w.r)}.md`],
+          modifiedFiles: [`src/${word(w.r)}.ts`],
+        },
+        fromHook: true,
+      },
+      "branch_summary",
+      anchor,
+    );
+    rewindIndex++;
+    anchor = w.writeAnchor(`segment-${rewindIndex}`);
+    segmentStart = w.state.bytes;
+    segmentTarget = (0.75 + w.r() * 0.25) * MB;
+    firstUserId = null;
+  };
+
+  // Leave room for a small active tail after the final rewind. The extra 80
+  // KiB covers the final summary/anchor plus overshoot from the last large tool
+  // result, so the tail is really written instead of being eaten by rounding.
+  const tailBytes = Math.max(32 * 1024, w.targetBytes * 0.007);
+  const abandonedTarget = w.targetBytes - tailBytes - 80 * 1024;
+  while (w.state.bytes < abandonedTarget) {
+    if (w.state.bytes - segmentStart >= segmentTarget) rewind();
+    const written = w.writeTurn();
+    if (firstUserId === null) firstUserId = written.userId;
+    turn++;
+    w.writeCustomNoise(turn);
+  }
+  // Abandon the in-progress segment too, then continue for a small tail. Real
+  // rewind-heavy sessions do have a little live work after the latest summary;
+  // together with the summary chain this lands the active branch near 1-2%.
+  if (w.state.bytes !== segmentStart) rewind();
+  do {
+    const written = w.writeTurn();
+    turn++;
+    w.writeCustomNoise(turn);
+    if (firstUserId === null) firstUserId = written.userId;
+  } while (w.state.bytes < w.targetBytes);
 }
 
 /**
- * Returns the cached fixture for (seed, mb), generating it when absent. The
- * file is written under a temporary name and renamed, so a half-written file
- * is never reused.
+ * A compaction-heavy linear session: compactions stay on the active path, and
+ * the final compaction is written at the end with its firstKeptEntryId near the
+ * tip, so almost all bytes precede the kept tail.
+ * @param {ReturnType<typeof createWriter>} w
+ */
+function writeCompactedShape(w) {
+  /** @type {string | null} */
+  let lastUserId = null;
+  let segmentStart = w.state.bytes;
+  let compactionTarget = (1.5 + w.r() * 1.5) * MB;
+  let turn = 0;
+  const compact = () => {
+    if (lastUserId === null) return;
+    w.writeCompaction(lastUserId);
+    segmentStart = w.state.bytes;
+    compactionTarget = (1.5 + w.r() * 1.5) * MB;
+  };
+  while (w.state.bytes < w.targetBytes) {
+    if (w.state.bytes - segmentStart >= compactionTarget) compact();
+    const written = w.writeTurn();
+    lastUserId = written.userId;
+    turn++;
+    w.writeCustomNoise(turn);
+  }
+  compact();
+}
+
+/**
+ * Writes a synthetic session file of about `mb` MiB.
+ * @param {string} file output path
+ * @param {FixtureOptions} opts
+ * @returns {FixtureStats}
+ */
+export function writeFixture(file, opts) {
+  const shape = opts.shape ?? "default";
+  assertFixtureShape(shape);
+  const w = createWriter(file, { ...opts, shape });
+  try {
+    w.setup();
+    if (shape === "rewound") writeRewoundShape(w);
+    else if (shape === "compacted") writeCompactedShape(w);
+    else writeDefaultShape(w);
+  } finally {
+    w.close();
+  }
+  return w.stats();
+}
+
+/**
+ * Cache path of a fixture for (seed, mb, shape) under dir.
  * @param {string} dir
  * @param {number} mb
  * @param {number} seed
+ * @param {FixtureShape} [shape]
+ */
+export function fixturePath(dir, mb, seed, shape = "default") {
+  assertFixtureShape(shape);
+  return path.join(
+    dir,
+    `session-v${FIXTURE_FORMAT}-${shape}-seed${seed}-${mb}mb.jsonl`,
+  );
+}
+
+/**
+ * Returns the cached fixture for (seed, mb, shape), generating it when absent.
+ * The file is written under a temporary name and renamed, so a half-written
+ * file is never reused.
+ * @param {string} dir
+ * @param {number} mb
+ * @param {number} seed
+ * @param {FixtureShape} [shape]
  * @returns {{ file: string, generated: boolean }}
  */
-export function ensureFixture(dir, mb, seed) {
+export function ensureFixture(dir, mb, seed, shape = "default") {
+  assertFixtureShape(shape);
   fs.mkdirSync(dir, { recursive: true });
-  const file = fixturePath(dir, mb, seed);
+  const file = fixturePath(dir, mb, seed, shape);
   if (fs.existsSync(file) && fs.statSync(file).size > 0)
     return { file, generated: false };
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    writeFixture(tmp, { mb, seed });
+    writeFixture(tmp, { mb, seed, shape });
     fs.renameSync(tmp, file);
   } catch (err) {
     fs.rmSync(tmp, { force: true });

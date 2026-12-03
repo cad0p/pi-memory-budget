@@ -2,8 +2,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { CASES, UsageError } from "./args.mjs";
+import { UsageError } from "./args.mjs";
 import { resolveBudgets } from "./budget.mjs";
+import { CASES, DEFAULT_CASES, isCase } from "./cases.mjs";
+import { FIXTURE_SHAPES } from "./fixture.mjs";
 
 /**
  * @typedef {object} ConfigFile
@@ -22,6 +24,9 @@ import { resolveBudgets } from "./budget.mjs";
  * @property {number} [sessionMb]
  * @property {string[]} [cases]
  * @property {number} [seed]
+ * @property {import("./fixture.mjs").FixtureShape} [shape] shape override for long/long2x fixtures
+ * @property {string} [baselinePi] pi command for vanilla/baseline configurations
+ * @property {string} [candidatePi] pi command for the candidate configuration
  * @property {string[]} [piArgs]
  * @property {boolean} [gc] GC normalization (default true)
  */
@@ -42,6 +47,9 @@ const KNOWN = new Set([
   "sessionMb",
   "cases",
   "seed",
+  "shape",
+  "baselinePi",
+  "candidatePi",
   "piArgs",
   "gc",
   "$schema",
@@ -88,7 +96,10 @@ export function loadConfigFile(file) {
  * @property {number} sessionMb
  * @property {string[]} cases
  * @property {number} seed
+ * @property {import("./fixture.mjs").FixtureShape} shape
  * @property {string | undefined} pi
+ * @property {string | undefined} baselinePi
+ * @property {string | undefined} candidatePi
  * @property {string[]} piArgs
  * @property {boolean} gc
  * @property {string} fixturesDir
@@ -115,9 +126,12 @@ export function resolveOptions(cli, tmpdir) {
     ...abs(cfg.extensions ?? [], cfgDir),
     ...abs(cli.extensions, process.cwd()),
   ];
-  if (extensions.length === 0)
+  const baselinePi = cli.baselinePi ?? cfg.baselinePi;
+  const candidatePi = cli.candidatePi ?? cfg.candidatePi;
+  const piComparison = baselinePi !== undefined || candidatePi !== undefined;
+  if (extensions.length === 0 && !piComparison)
     throw new UsageError(
-      "run needs at least one --extension <path> (or 'extensions' in the config)",
+      "run needs at least one --extension <path> (or 'extensions' in the config); for a pi-vs-pi comparison pass --baseline-pi and/or --candidate-pi instead",
     );
   const cwd = cli.cwd
     ? path.resolve(cli.cwd)
@@ -137,15 +151,20 @@ export function resolveOptions(cli, tmpdir) {
       ? { "*": cfg.setup }
       : { ...(cfg.setup ?? {}) };
   for (const k of Object.keys(setup)) {
-    if (k !== "*" && !CASES.includes(k))
+    if (k !== "*" && !isCase(k))
       throw new UsageError(
         `setup key "${k}" must be "*" or one of ${CASES.join(", ")}`,
       );
   }
-  const cases = cli.cases ?? cfg.cases ?? CASES;
-  const bad = cases.filter((c) => !CASES.includes(c));
+  const cases = cli.cases ?? cfg.cases ?? [...DEFAULT_CASES];
+  const bad = cases.filter((c) => !isCase(c));
   if (bad.length)
     throw new UsageError(`unknown case(s) in config: ${bad.join(", ")}`);
+  const shape = cli.shape ?? cfg.shape ?? "default";
+  if (!FIXTURE_SHAPES.includes(shape))
+    throw new UsageError(
+      `unknown fixture shape "${shape}" (expected ${FIXTURE_SHAPES.join(", ")})`,
+    );
   const { budgets, waivers } = resolveBudgets(
     cfg.budgets,
     /** @type {Record<string, unknown> | undefined} */ (cfg.waivers),
@@ -168,7 +187,10 @@ export function resolveOptions(cli, tmpdir) {
     sessionMb: cli.sessionMb ?? cfg.sessionMb ?? 200,
     cases,
     seed: cli.seed ?? cfg.seed ?? 1,
+    shape,
     pi: cli.pi,
+    baselinePi,
+    candidatePi,
     piArgs: [...(cfg.piArgs ?? []), ...cli.piArgs],
     gc: cli.noGc ? false : cfg.gc !== false,
     fixturesDir: cli.fixturesDir

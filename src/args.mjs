@@ -1,12 +1,14 @@
 // Command line parsing for the pi-memory-budget CLI.
 
 import { parseArgs } from "node:util";
+import { CASES, isCase } from "./cases.mjs";
+import { FIXTURE_SHAPES } from "./fixture.mjs";
 
 export const USAGE = `pi-memory-budget: memory budgets for pi extensions
 
 Usage:
-  pi-memory-budget run --extension <path> [options]
-  pi-memory-budget fixture --mb <n> --out <file.jsonl> [--seed <n>]
+  pi-memory-budget run [--extension <path>] [options]
+  pi-memory-budget fixture --mb <n> --out <file.jsonl> [--seed <n>] [--shape <default|rewound|compacted>]
 
 run options:
   --extension <path>           extension under test (repeatable, passed to pi as -e)
@@ -20,9 +22,16 @@ run options:
   --settle-max <s>             cap on the quiescence wait; "not settled" past it (default 120)
   --settle-min <s>             no settle before this time; every run is forced-GC'd by then (default 30)
   --session-mb <n>             size of the long session fixture in MiB (default 200)
-  --cases <list>               comma-separated: fresh,long,long2x (default all)
+  --cases <list>               comma-separated subset of fresh,long,long2x,rewound,rewound2x,compacted
+                               (default fresh,long,long2x; the rewind/compaction shapes are opt-in)
   --seed <n>                   fixture seed (default 1)
+  --shape <shape>              fixture shape for long/long2x: default, rewound or compacted
+                               (rewound/rewound2x/compacted cases always use their own shape)
   --pi <cmd>                   pi command (default: ./node_modules/.bin/pi of --cwd, then PATH)
+  --baseline-pi <cmd>          pi command for the vanilla/baseline configuration (default: --pi)
+  --candidate-pi <cmd>         pi command for the candidate configuration (default: --pi);
+                               --baseline-pi and/or --candidate-pi compare pi builds when no
+                               extension is given
   --pi-arg <arg>               extra argument for every pi process (repeatable)
   --no-gc                      do not start pi with --expose-gc and the GC harness
                                (default: on — steady is measured after forced GCs)
@@ -55,7 +64,10 @@ there the checks are REPORT-ONLY and the exit code is 0 unless the run itself fa
  * @property {number | undefined} sessionMb
  * @property {string[] | undefined} cases
  * @property {number | undefined} seed
+ * @property {import("./fixture.mjs").FixtureShape | undefined} shape
  * @property {string | undefined} pi
+ * @property {string | undefined} baselinePi
+ * @property {string | undefined} candidatePi
  * @property {string[]} piArgs
  * @property {string | undefined} report
  * @property {string | undefined} json
@@ -86,8 +98,6 @@ function num(v, name, rule = {}) {
 
 export class UsageError extends Error {}
 
-export const CASES = ["fresh", "long", "long2x"];
-
 /**
  * @param {string[]} argv arguments after the "run" subcommand
  * @returns {RunOptions & { help: boolean }}
@@ -112,7 +122,10 @@ export function parseRunArgs(argv) {
         "session-mb": { type: "string" },
         cases: { type: "string" },
         seed: { type: "string" },
+        shape: { type: "string" },
         pi: { type: "string" },
+        "baseline-pi": { type: "string" },
+        "candidate-pi": { type: "string" },
         "pi-arg": { type: "string", multiple: true },
         report: { type: "string" },
         json: { type: "string" },
@@ -132,7 +145,7 @@ export function parseRunArgs(argv) {
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const bad = cases.filter((c) => !CASES.includes(c));
+    const bad = cases.filter((c) => !isCase(c));
     if (bad.length || cases.length === 0) {
       throw new UsageError(
         `--cases must be a comma-separated subset of ${CASES.join(",")}, got "${v.cases}"`,
@@ -142,6 +155,16 @@ export function parseRunArgs(argv) {
   for (const e of v.env ?? []) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(e))
       throw new UsageError(`--env expects K=V, got "${e}"`);
+  }
+  if (
+    v.shape !== undefined &&
+    !FIXTURE_SHAPES.includes(
+      /** @type {import("./fixture.mjs").FixtureShape} */ (v.shape),
+    )
+  ) {
+    throw new UsageError(
+      `--shape must be one of ${FIXTURE_SHAPES.join(",")}, got "${v.shape}"`,
+    );
   }
   return {
     extensions: v.extension ?? [],
@@ -157,7 +180,12 @@ export function parseRunArgs(argv) {
     sessionMb: num(v["session-mb"], "session-mb", { min: 1 }),
     cases,
     seed: num(v.seed, "seed", { integer: true }),
+    shape: /** @type {import("./fixture.mjs").FixtureShape | undefined} */ (
+      v.shape
+    ),
     pi: v.pi,
+    baselinePi: v["baseline-pi"],
+    candidatePi: v["candidate-pi"],
     piArgs: v["pi-arg"] ?? [],
     report: v.report,
     json: v.json,
@@ -170,7 +198,7 @@ export function parseRunArgs(argv) {
 
 /**
  * @param {string[]} argv arguments after the "fixture" subcommand
- * @returns {{ mb: number, out: string, seed: number, cwd: string | undefined, help: boolean }}
+ * @returns {{ mb: number, out: string, seed: number, shape: import("./fixture.mjs").FixtureShape, cwd: string | undefined, help: boolean }}
  */
 export function parseFixtureArgs(argv) {
   let parsed;
@@ -182,6 +210,7 @@ export function parseFixtureArgs(argv) {
         mb: { type: "string" },
         out: { type: "string" },
         seed: { type: "string" },
+        shape: { type: "string" },
         cwd: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
@@ -193,10 +222,21 @@ export function parseFixtureArgs(argv) {
   if (!v.help && (v.mb === undefined || v.out === undefined)) {
     throw new UsageError("fixture needs --mb <n> and --out <file.jsonl>");
   }
+  const shape = v.shape ?? "default";
+  if (
+    !FIXTURE_SHAPES.includes(
+      /** @type {import("./fixture.mjs").FixtureShape} */ (shape),
+    )
+  ) {
+    throw new UsageError(
+      `--shape must be one of ${FIXTURE_SHAPES.join(",")}, got "${shape}"`,
+    );
+  }
   return {
     mb: num(v.mb, "mb", { min: 0.01 }) ?? 0,
     out: v.out ?? "",
     seed: num(v.seed, "seed", { integer: true }) ?? 1,
+    shape: /** @type {import("./fixture.mjs").FixtureShape} */ (shape),
     cwd: v.cwd,
     help: v.help ?? false,
   };

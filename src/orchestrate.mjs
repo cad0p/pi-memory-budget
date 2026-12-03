@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { evaluate } from "./budget.mjs";
+import { caseShape, caseSizeMultiplier } from "./cases.mjs";
 import { ensureFixture } from "./fixture.mjs";
 import { GC_HARNESS, piVersion, resolvePi } from "./pi.mjs";
 import { hasSmaps, measurePlatform } from "./platform.mjs";
@@ -46,9 +47,50 @@ function runSetup(command, cwd, env) {
 export async function runBudget(o, hooks = {}) {
   const log = hooks.log ?? (() => {});
   const measure = hooks.measure ?? measureRun;
-  const pi = resolvePi({ pi: o.pi, cwd: o.cwd });
-  const version = await piVersion(pi, o.cwd);
-  log(`pi ${version} (${pi.source}: ${pi.command})`);
+  const defaultPi = resolvePi({ pi: o.pi, cwd: o.cwd });
+  /** @param {string | undefined} cmd @param {string} source */
+  const explicitPi = (cmd, source) => {
+    if (cmd === undefined) return defaultPi;
+    return { ...resolvePi({ pi: cmd, cwd: o.cwd }), source };
+  };
+  // The vanilla no-extension reference and a baseline-extension build are the
+  // reference side; candidate extensions run on the candidate pi. With no
+  // extension at all this is the pi-core comparison mode: baseline pi versus
+  // candidate pi, measured through exactly the same matrix and checks.
+  const referencePi = explicitPi(o.baselinePi, "--baseline-pi");
+  const candidatePi = explicitPi(o.candidatePi, "--candidate-pi");
+  /** @param {{command: string, args: string[]}} x @param {{command: string, args: string[]}} y */
+  const sameCommand = (x, y) =>
+    x.command === y.command && x.args.join("\u0000") === y.args.join("\u0000");
+  const samePi = sameCommand(referencePi, candidatePi);
+  /** @type {Map<string, string>} */
+  const versionCache = new Map();
+  /** @param {{command: string, args: string[]}} spec */
+  const versionOf = async (spec) => {
+    const key = `${spec.command}\u0000${spec.args.join("\u0000")}`;
+    let v = versionCache.get(key);
+    if (v === undefined) {
+      v = await piVersion(spec, o.cwd);
+      versionCache.set(key, v);
+    }
+    return v;
+  };
+  const referenceVersion = await versionOf(referencePi);
+  const candidateVersion = samePi
+    ? referenceVersion
+    : await versionOf(candidatePi);
+  if (samePi) {
+    log(
+      `pi ${referenceVersion} (${referencePi.source}: ${referencePi.command})`,
+    );
+  } else {
+    log(
+      `vanilla/baseline pi ${referenceVersion} (${referencePi.source}: ${referencePi.command})`,
+    );
+    log(
+      `candidate pi ${candidateVersion} (${candidatePi.source}: ${candidatePi.command})`,
+    );
+  }
   // Issue #10: the checks read the deduplicated metric where smaps exists.
   // Everywhere else the sampler can only sum RSS, which charges a forked node
   // child for the node binary pi already maps, so nothing is decided there.
@@ -60,19 +102,26 @@ export async function runBudget(o, hooks = {}) {
       : `metric: summed RSS only (${measurePlatform()} has no /proc/<pid>/smaps): checks are report-only, exit 0 unless the run itself fails`,
   );
 
-  /** @type {Record<string, string | null>} */
+  /** @type {Record<string, { file: string, bytes: number, shape: import("./fixture.mjs").FixtureShape, targetMb: number } | null>} */
   const sessions = {};
   for (const c of o.cases) {
-    if (c === "fresh") sessions[c] = null;
-    else {
-      const mb = c === "long" ? o.sessionMb : o.sessionMb * 2;
-      const t = Date.now();
-      const { file, generated } = ensureFixture(o.fixturesDir, mb, o.seed);
-      log(
-        `fixture ${c}: ${file} (${(fs.statSync(file).size / 1048576).toFixed(0)} MiB, ${generated ? `generated in ${((Date.now() - t) / 1000).toFixed(1)}s` : "cached"})`,
-      );
-      sessions[c] = file;
+    if (c === "fresh") {
+      sessions[c] = null;
+      continue;
     }
+    // long/long2x are the traditional generic cases and can be re-shaped for
+    // experiments; the shape-specific cases are fixed so several shapes can be
+    // compared side by side in one run.
+    const shape = c === "long" || c === "long2x" ? o.shape : caseShape(c);
+    if (shape === null) throw new Error(`case ${c} has no fixture shape`);
+    const mb = o.sessionMb * caseSizeMultiplier(c);
+    const t = Date.now();
+    const { file, generated } = ensureFixture(o.fixturesDir, mb, o.seed, shape);
+    const bytes = fs.statSync(file).size;
+    log(
+      `fixture ${c}: ${file} (${(bytes / 1048576).toFixed(0)} MiB, shape ${shape}, ${generated ? `generated in ${((Date.now() - t) / 1000).toFixed(1)}s` : "cached"})`,
+    );
+    sessions[c] = { file, bytes, shape, targetMb: mb };
   }
 
   // The GC harness is a normal -e extension loaded in every configuration
@@ -81,9 +130,13 @@ export async function runBudget(o, hooks = {}) {
   if (o.gc)
     log("gc normalization: --expose-gc + harness extension in every pi run");
 
-  /** @type {Record<string, string[]>} */
-  const configs = { vanilla: [], candidate: o.extensions };
-  if (o.baselineExtensions.length) configs.baseline = o.baselineExtensions;
+  /** @type {Record<string, { extensions: string[], pi: typeof referencePi }>} */
+  const configs = {
+    vanilla: { extensions: [], pi: referencePi },
+    candidate: { extensions: o.extensions, pi: candidatePi },
+  };
+  if (o.baselineExtensions.length)
+    configs.baseline = { extensions: o.baselineExtensions, pi: referencePi };
 
   /** @type {import("./budget.mjs").Measurements} */
   const measurements = {};
@@ -97,13 +150,17 @@ export async function runBudget(o, hooks = {}) {
     // runs outermost, so a slow drift of the machine hits every configuration alike
     for (let run = 1; run <= o.runs; run++) {
       for (const c of o.cases) {
-        for (const [name, extensions] of Object.entries(configs)) {
+        for (const [name, config] of Object.entries(configs)) {
           let sessionFile = null;
           const src = sessions[c];
           if (src) {
             // pi may append to the session file: every run gets its own copy
             sessionFile = path.join(workDir, `${c}-${name}-${run}.jsonl`);
-            fs.copyFileSync(src, sessionFile, fs.constants.COPYFILE_FICLONE);
+            fs.copyFileSync(
+              src.file,
+              sessionFile,
+              fs.constants.COPYFILE_FICLONE,
+            );
           }
           const env = { ...process.env, ...o.env };
           const setup = o.setup[c] ?? o.setup["*"];
@@ -118,8 +175,8 @@ export async function runBudget(o, hooks = {}) {
           }
           log(`run ${run}/${o.runs} case=${c} config=${name} (${o.window}s)`);
           const r = await measure({
-            pi,
-            extensions,
+            pi: config.pi,
+            extensions: config.extensions,
             harnessExtensions: harness,
             gc: o.gc,
             sessionFile,
@@ -164,9 +221,35 @@ export async function runBudget(o, hooks = {}) {
     metric,
     reportOnly,
   });
+  /** @type {Record<string, { bytes: number, shape: string, targetMb: number }>} */
+  const fixtures = {};
+  for (const [c, info] of Object.entries(sessions)) {
+    if (info)
+      fixtures[c] = {
+        bytes: info.bytes,
+        shape: info.shape,
+        targetMb: info.targetMb,
+      };
+  }
+  /** @param {typeof referencePi} spec @param {string} version */
+  const describePi = (spec, version) => ({
+    command: spec.command,
+    args: spec.args,
+    source: spec.source,
+    version,
+  });
   const meta = {
-    piVersion: version,
-    piSource: pi.source,
+    piVersion: samePi
+      ? referenceVersion
+      : `${referenceVersion} (vanilla/baseline) / ${candidateVersion} (candidate)`,
+    piSource: samePi ? referencePi.source : "multiple",
+    pi: {
+      reference: describePi(referencePi, referenceVersion),
+      candidate: describePi(candidatePi, candidateVersion),
+      comparison: o.baselinePi !== undefined || o.candidatePi !== undefined,
+      same: samePi,
+    },
+    fixtures,
     platform: `${measurePlatform()}-${process.arch}, node ${process.version}, ${os.cpus().length} cpus`,
     metric,
     reportOnly,
@@ -177,6 +260,7 @@ export async function runBudget(o, hooks = {}) {
     settleMaxSec: o.settleMax,
     settleMinSec: o.settleMin,
     seed: o.seed,
+    shape: o.shape,
     gc: o.gc,
     cases: o.cases,
     extensions: o.extensions,

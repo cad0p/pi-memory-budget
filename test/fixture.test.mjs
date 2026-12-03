@@ -5,6 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  parseSessionEntries,
+  SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import {
   ensureFixture,
   fixturePath,
   mulberry32,
@@ -17,6 +21,44 @@ process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
 /** @param {string} f */
 const sha = (f) =>
   crypto.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
+
+/**
+ * Parse a fixture and compute its final leaf-to-root branch independently of
+ * the generator's own bookkeeping.
+ * @param {string} f
+ */
+function readTree(f) {
+  const lines = fs.readFileSync(f, "utf8").split("\n");
+  assert.equal(lines.pop(), "", "file ends with a newline");
+  const entries = lines.map((l) => JSON.parse(l));
+  const [header, ...rest] = entries;
+  const byId = new Map(rest.map((e) => [e.id, e]));
+  /** @type {Map<string, { start: number, end: number }>} */
+  const positions = new Map();
+  let offset = 0;
+  for (const line of lines) {
+    const n = Buffer.byteLength(`${line}\n`);
+    const e = JSON.parse(line);
+    if (typeof e.id === "string")
+      positions.set(e.id, { start: offset, end: offset + n });
+    offset += n;
+  }
+  /** @type {string[]} leaf-to-root */
+  const active = [];
+  let cursor = rest.at(-1)?.id ?? null;
+  while (cursor !== null) {
+    active.push(cursor);
+    cursor = byId.get(cursor)?.parentId ?? null;
+  }
+  return {
+    header,
+    rest,
+    byId,
+    positions,
+    totalBytes: offset,
+    activeIds: new Set(active),
+  };
+}
 
 test("mulberry32 is deterministic and in [0,1)", () => {
   const a = mulberry32(7);
@@ -109,6 +151,17 @@ test("fixture follows pi's session format (v3 header, tree, entry types)", () =>
   assert.ok(st.types["message:toolResult"] > 50);
   assert.ok(st.types["message:system"] === 1);
   assert.ok(st.types.label > 0, "labels");
+
+  // pi's SessionManager agrees with the generator's own active-branch
+  // bookkeeping: the leaf path is the reported active branch, not the whole
+  // append-only file.
+  const sm = SessionManager.inMemory(
+    header.cwd,
+    {},
+    parseSessionEntries(fs.readFileSync(f, "utf8")),
+  );
+  assert.equal(sm.getEntryCount(), st.entries);
+  assert.equal(sm.getBranch().length, st.activeBranchEntries);
 });
 
 test("fixture has branches, thinking blocks and varied tool result sizes", () => {
@@ -173,4 +226,138 @@ test("ensureFixture caches by seed and size and leaves no temp files", () => {
   assert.equal(sha(first.file), sha(second.file));
   assert.deepEqual(fs.readdirSync(cache), [path.basename(first.file)]);
   assert.equal(ensureFixture(cache, 3, 4).generated, true);
+  const rewound = ensureFixture(cache, 2, 4, "rewound");
+  assert.equal(rewound.generated, true);
+  assert.notEqual(rewound.file, first.file, "the cache key includes shape");
+  assert.match(path.basename(rewound.file), /-rewound-/);
+});
+
+test("rewound fixture: navigate_tree-shaped valid tree, small active branch, pi parses it", () => {
+  const f = path.join(dir, "rewound.jsonl");
+  const st = writeFixture(f, { mb: 12, seed: 3, shape: "rewound" });
+  const tree = readTree(f);
+  assert.equal(tree.rest.length, st.entries);
+  assert.equal(tree.totalBytes, st.bytes);
+  assert.equal(tree.header.type, "session");
+
+  // pi's own session parser accepts every generated entry (the devDependency
+  // makes this a unit test; no pi process is started).
+  const parsed = parseSessionEntries(fs.readFileSync(f, "utf8"));
+  assert.equal(parsed.length, tree.rest.length + 1);
+  const sm = SessionManager.inMemory(tree.header.cwd, {}, parsed);
+  assert.equal(sm.getEntryCount(), st.entries);
+  assert.equal(sm.getBranch().length, st.activeBranchEntries);
+  assert.ok(
+    sm.getBranch().length / sm.getEntryCount() < 0.1,
+    `active entries ${sm.getBranch().length}/${sm.getEntryCount()}: the tree is mostly abandoned work`,
+  );
+
+  // Independently recompute the leaf path and its bytes.
+  let activeBytes = 0;
+  for (const id of tree.activeIds) {
+    const p = tree.positions.get(id);
+    assert.ok(p, `position of active entry ${id}`);
+    activeBytes += p.end - p.start;
+  }
+  assert.equal(activeBytes, st.activeBranchBytes);
+  assert.equal(tree.activeIds.size, st.activeBranchEntries);
+  assert.ok(
+    st.activeBranchRatio >= 0.01 && st.activeBranchRatio <= 0.021,
+    `active branch ratio ${(st.activeBranchRatio * 100).toFixed(2)}%`,
+  );
+
+  const summaries = tree.rest.filter((e) => e.type === "branch_summary");
+  const rewindsPerMb = summaries.length / 12;
+  assert.ok(
+    rewindsPerMb >= 0.8 && rewindsPerMb <= 1.5,
+    `rewinds per MB ${rewindsPerMb}`,
+  );
+  assert.ok(summaries.length >= 8, `branch summaries: ${summaries.length}`);
+
+  const activeEntries = tree.rest.filter((e) => tree.activeIds.has(e.id));
+  const activeAnchors = activeEntries.filter(
+    (e) => e.type === "label" && e.label?.startsWith("anchor:"),
+  );
+  assert.ok(
+    activeAnchors.length >= summaries.length,
+    `active anchors ${activeAnchors.length} vs summaries ${summaries.length}`,
+  );
+  for (const summary of summaries) {
+    const parent = tree.byId.get(summary.parentId);
+    assert.equal(parent?.type, "label", "summary is parented on an anchor");
+    assert.match(parent?.label ?? "", /^anchor:/);
+    assert.ok(
+      tree.activeIds.has(summary.id),
+      "the summary chain is the active branch",
+    );
+    const abandonedLeaf = tree.byId.get(summary.fromId);
+    assert.equal(abandonedLeaf?.type, "label");
+    assert.match(abandonedLeaf?.label ?? "", /^branch:/);
+    assert.ok(
+      !tree.activeIds.has(summary.fromId),
+      "branch_summary.fromId is the abandoned leaf",
+    );
+  }
+  for (const e of tree.rest.filter(
+    (x) => x.type === "label" && x.label?.startsWith("branch:"),
+  )) {
+    assert.ok(!tree.activeIds.has(e.id), "branch labels stay abandoned");
+  }
+});
+
+test("compacted fixture: compactions on the active path, most bytes before the last kept entry", () => {
+  const f = path.join(dir, "compacted.jsonl");
+  const st = writeFixture(f, { mb: 10, seed: 2, shape: "compacted" });
+  const tree = readTree(f);
+  const parsed = parseSessionEntries(fs.readFileSync(f, "utf8"));
+  assert.equal(parsed.length, tree.rest.length + 1);
+  const sm = SessionManager.inMemory(tree.header.cwd, {}, parsed);
+  assert.equal(sm.getBranch().length, st.activeBranchEntries);
+  assert.equal(st.branches, 0, "the compacted control shape is linear");
+  assert.ok(st.activeBranchRatio > 0.98);
+
+  const compactions = tree.rest.filter((e) => e.type === "compaction");
+  assert.ok(compactions.length >= 4, `compactions: ${compactions.length}`);
+  for (const c of compactions) {
+    assert.ok(tree.activeIds.has(c.id), "compaction is on the active path");
+    assert.ok(tree.byId.has(c.firstKeptEntryId), "firstKeptEntryId exists");
+  }
+  const last = compactions.at(-1);
+  assert.ok(last, "at least one compaction");
+  const keptPosition = tree.positions.get(last.firstKeptEntryId);
+  assert.ok(keptPosition, "position of firstKeptEntryId");
+  const beforeRatio = keptPosition.start / tree.totalBytes;
+  assert.ok(
+    beforeRatio > 0.85,
+    `bytes before the final firstKeptEntryId: ${(beforeRatio * 100).toFixed(1)}%`,
+  );
+
+  // pi's compaction-aware context starts at the final compaction and then
+  // resumes at firstKeptEntryId; it does not replay the megabytes before it.
+  const context = sm.buildContextEntries();
+  assert.equal(context[0]?.id, last.id);
+  assert.ok(
+    context.some((e) => e.id === last.firstKeptEntryId),
+    "context includes the first kept entry after the compaction marker",
+  );
+  assert.ok(
+    context.length < Math.max(10, sm.getBranch().length * 0.05),
+    `compaction-aware context entries ${context.length} vs branch ${sm.getBranch().length}`,
+  );
+});
+
+test("fixture determinism and cache keys include shape", () => {
+  const a = path.join(dir, "shape-a.jsonl");
+  const b = path.join(dir, "shape-b.jsonl");
+  const c = path.join(dir, "shape-c.jsonl");
+  writeFixture(a, { mb: 3, seed: 17, shape: "rewound" });
+  writeFixture(b, { mb: 3, seed: 17, shape: "rewound" });
+  writeFixture(c, { mb: 3, seed: 17, shape: "compacted" });
+  assert.equal(sha(a), sha(b));
+  assert.notEqual(sha(a), sha(c));
+  assert.notEqual(
+    fixturePath(dir, 3, 17, "rewound"),
+    fixturePath(dir, 3, 17, "compacted"),
+  );
+  assert.match(fixturePath(dir, 3, 17, "rewound"), /rewound/);
 });
