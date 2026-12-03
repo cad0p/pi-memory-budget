@@ -315,18 +315,22 @@ function createWriter(file, opts) {
   /**
    * One user turn plus 1-4 assistant steps and their tool results.
    * @param {string | null} [parent]
-   * @param {(id: string) => void} [onToolResult] invoked immediately after each
-   *   tool result is written. Fixture format v1 drew its per-result `r() < 0.02`
-   *   labelable check at exactly that point, and the default shape must keep
-   *   that draw order for byte identity with v1 — see writeDefaultShape.
+   * @param {{ onUser?: (id: string) => void, onToolResult?: (id: string) => void }} [hooks]
+   *   onUser fires immediately after the user entry is written, before the
+   *   assistant steps; onToolResult immediately after each tool result. Fixture
+   *   format v1 pushed the user id into its label pool BEFORE the turn's tool
+   *   results, so the pool order — and which entry `labelable[floor(r()*len)]`
+   *   picks — depends on hooks firing at exactly those points. See
+   *   writeDefaultShape (byte-frozen).
    * @returns {{ userId: string }}
    */
-  const writeTurn = (parent, onToolResult) => {
+  const writeTurn = (parent, hooks) => {
     const userId = add(
       message({ role: "user", content: text(logInt(20, 2500)) }),
       "message:user",
       parent,
     );
+    if (hooks?.onUser) hooks.onUser(userId);
     const steps = 1 + Math.floor(r() * 4);
     for (let s = 0; s < steps; s++) {
       const nCalls = r() < 0.15 ? 0 : 1 + Math.floor(r() * 3);
@@ -381,7 +385,7 @@ function createWriter(file, opts) {
           }),
           "message:toolResult",
         );
-        if (onToolResult) onToolResult(id);
+        if (hooks?.onToolResult) hooks.onToolResult(id);
       }
       if (nCalls === 0) break;
     }
@@ -556,19 +560,24 @@ function writeDefaultShape(w) {
         );
       }
     }
-    // Byte-frozen: fixture format v1 drew the `r() < 0.02` labelable check
-    // inline, immediately after each tool result inside the turn. The hook has
-    // to fire at that exact point: deferring the draws to after the turn (or
-    // reordering anything else in this loop) changes every subsequent byte and
-    // silently makes long/long2x numbers incomparable across versions. Do not
+    // Byte-frozen: fixture format v1 pushed the user id into branchPoints and
+    // labelable right after the user entry — BEFORE the turn's tool results —
+    // and drew the `r() < 0.02` labelable check inline after each tool result.
+    // Both hooks have to fire at those exact points: reordering them changes
+    // the labelable pool order, so a label's targetId diverges even when the
+    // RNG stream itself is still in sync (PR #13 review, 12 MB seed 1). Do not
     // deduplicate or re-order this path without re-verifying the pinned sha256
-    // in test/fixture.test.mjs against origin/main's generator.
-    const written = w.writeTurn(parent, (id) => {
-      if (w.r() < 0.02) labelable.push(id);
+    // values in test/fixture.test.mjs against origin/main's generator.
+    w.writeTurn(parent, {
+      onUser: (id) => {
+        branchPoints.push(id);
+        if (branchPoints.length > 400) branchPoints.splice(0, 100);
+        labelable.push(id);
+      },
+      onToolResult: (id) => {
+        if (w.r() < 0.02) labelable.push(id);
+      },
     });
-    branchPoints.push(written.userId);
-    if (branchPoints.length > 400) branchPoints.splice(0, 100);
-    labelable.push(written.userId);
     w.writeCustomNoise(turn);
     if (w.r() < 0.004) {
       // compaction: summary + prompt checkpoint; firstKeptEntryId keeps the

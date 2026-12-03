@@ -217,27 +217,95 @@ test("fixture is deterministic per seed and size, and the size is on target", ()
 });
 
 test("default fixture is byte-identical to the v1 generator on origin/main", () => {
-  // Pin computed from origin/main's src/fixture.mjs (the generator before
-  // shapes existed), verified 2026-12-03: `writeFixture(f, { mb, seed: 1 })`.
-  // The long/long2x cases must measure the same bytes main produced, or every
-  // consumer's numbers silently shift with this change. If this test fails,
-  // the default shape diverged — do not ship that; see the byte-frozen note in
-  // writeDefaultShape.
-  const f = path.join(dir, "pin-1mb.jsonl");
-  const st = writeFixture(f, { mb: 1, seed: 1 });
-  assert.equal(
-    sha(f),
-    "85d75d7a1e923acaf5e90fe7d168eb0bee61d895dc89f3afdc04bca8dd10ec57",
-    "sha256 of the 1 MiB seed-1 default fixture must match the v1 generator",
-  );
-  assert.equal(st.bytes, 1076190);
-  assert.equal(st.entries, 433);
-  assert.equal(st.branches, 0);
-  const f3 = path.join(dir, "pin-3mb.jsonl");
-  const st3 = writeFixture(f3, { mb: 3, seed: 1 });
-  assert.equal(st3.bytes, 3176857);
-  assert.equal(st3.entries, 1581);
-  assert.equal(st3.branches, 1);
+  // Pins computed from origin/main's src/fixture.mjs (the generator before
+  // shapes existed), verified 2026-12-03 across sizes and seeds. The
+  // long/long2x cases must measure the same bytes main produced, or every
+  // consumer's numbers silently shift with this change. Divergence hid at
+  // small sizes twice in review (RNG draw order, then label-pool order — the
+  // latter only shows once a label entry is drawn, which small fixtures rarely
+  // reach), so the pin covers 1/5/12/50 MB x seeds 1/3, not just one small
+  // fixture. If this test fails, the default shape diverged — do not ship
+  // that; see the byte-frozen note in writeDefaultShape.
+  // columns: seed, mb, bytes, entries, branches, sha256
+  /** @type {[number, number, number, number, number, string][]} */
+  const pins = [
+    [
+      1,
+      1,
+      1076190,
+      433,
+      0,
+      "85d75d7a1e923acaf5e90fe7d168eb0bee61d895dc89f3afdc04bca8dd10ec57",
+    ],
+    [
+      1,
+      5,
+      5246312,
+      2535,
+      2,
+      "799480acc8c15a143ac813b28255f8db878ce784710fa9a40f80402bb6662508",
+    ],
+    [
+      1,
+      12,
+      12588394,
+      5849,
+      6,
+      "5bc7414bb4048b6604be7034653fa5ef43e4061a4830112a91069623001a8720",
+    ],
+    [
+      1,
+      50,
+      52435025,
+      25058,
+      11,
+      "db6758e0bfdae21c7d7e3cb9337ba11879911dfa86da4e8a8921ddf01345cee3",
+    ],
+    [
+      3,
+      1,
+      1055748,
+      569,
+      0,
+      "d3f3f95ab215657e1e0b53e89bac9dbdc495ce1dca356ccd8004f8f65dc3a490",
+    ],
+    [
+      3,
+      5,
+      5252708,
+      2635,
+      0,
+      "86f0e14adfdf52468f071e8c91bf3c72a855d3df9b4493c64bde1ad0cf9501e0",
+    ],
+    [
+      3,
+      12,
+      12583011,
+      6215,
+      3,
+      "c710e74fc8aa9e11c89750f5a82c2dcb9fb9a7c287ef2a44950e0f6a2e424155",
+    ],
+    [
+      3,
+      50,
+      52433039,
+      24897,
+      13,
+      "7b46afc7b325acbaa8bfa7f1431140b40a5813143d1e78716f8050ef6ea452a9",
+    ],
+  ];
+  for (const [seed, mb, bytes, entries, branches, sha256] of pins) {
+    const f = path.join(dir, `pin-${mb}mb-s${seed}.jsonl`);
+    const st = writeFixture(f, { mb, seed });
+    assert.equal(
+      sha(f),
+      sha256,
+      `sha256 of the ${mb} MiB seed-${seed} default fixture must match the v1 generator`,
+    );
+    assert.equal(st.bytes, bytes);
+    assert.equal(st.entries, entries);
+    assert.equal(st.branches, branches);
+  }
 });
 
 test("ensureFixture caches by seed and size and leaves no temp files", () => {
