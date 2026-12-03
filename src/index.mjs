@@ -19,6 +19,7 @@ export { hasSmaps, measurePlatform } from "./platform.mjs";
 export { renderJson, renderMarkdown } from "./report.mjs";
 export {
   dedupeMappings,
+  isProcessGoneCode,
   mappingKey,
   parseSmaps,
   readRss,
