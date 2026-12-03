@@ -40,6 +40,12 @@ test("run: all options parse", () => {
     "/fx",
     "--seed",
     "9",
+    "--shape",
+    "rewound",
+    "--baseline-pi",
+    "sh",
+    "--candidate-pi",
+    "node /candidate/cli.js",
     "--quiet",
   ]);
   assert.deepEqual(a.extensions, ["a.ts", "b.ts"]);
@@ -52,6 +58,9 @@ test("run: all options parse", () => {
   assert.deepEqual(a.cases, ["fresh", "long"]);
   assert.equal(a.pi, "node /x/cli.js");
   assert.equal(a.seed, 9);
+  assert.equal(a.shape, "rewound");
+  assert.equal(a.baselinePi, "sh");
+  assert.equal(a.candidatePi, "node /candidate/cli.js");
   assert.equal(a.quiet, true);
 });
 
@@ -67,6 +76,7 @@ test("run: invalid input raises UsageError", () => {
   assert.throws(() => parseRunArgs(["--runs", "1.5"]), UsageError);
   assert.throws(() => parseRunArgs(["--window", "abc"]), UsageError);
   assert.throws(() => parseRunArgs(["--cases", "fresh,huge"]), /subset of/);
+  assert.throws(() => parseRunArgs(["--shape", "huge"]), /--shape/);
   assert.throws(() => parseRunArgs(["--env", "NOEQUALS"]), /K=V/);
   assert.throws(() => parseRunArgs(["--bogus"]), UsageError);
   assert.throws(() => parseRunArgs(["positional"]), UsageError);
@@ -79,11 +89,20 @@ test("fixture: args", () => {
       mb: 200,
       out: "f.jsonl",
       seed: 3,
+      shape: "default",
       cwd: undefined,
       help: false,
     },
   );
   assert.equal(parseFixtureArgs(["--mb", "1", "--out", "x"]).seed, 1);
+  assert.equal(
+    parseFixtureArgs(["--mb", "1", "--out", "x", "--shape", "rewound"]).shape,
+    "rewound",
+  );
+  assert.throws(
+    () => parseFixtureArgs(["--mb", "1", "--out", "x", "--shape", "bad"]),
+    /--shape/,
+  );
   assert.throws(() => parseFixtureArgs(["--mb", "5"]), /needs --mb/);
   assert.throws(() => parseFixtureArgs(["--out", "x"]), /needs --mb/);
 });
@@ -130,7 +149,52 @@ test("resolveOptions: defaults, config file and CLI precedence, path resolution"
     assert.deepEqual(o.waivers, { growth2x: "linear index, tracked in #9" });
     assert.deepEqual(o.setup, { "*": "echo hi" });
     assert.equal(o.fixturesDir, path.join("/tmpx", "pi-memory-budget"));
+    assert.equal(o.shape, "default");
     assert.equal(o.cwd, process.cwd());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveOptions: pi-vs-pi needs no extension; cases stay opt-in and config shape validates", () => {
+  const piOnly = resolveOptions(
+    parseRunArgs(["--baseline-pi", "sh", "--candidate-pi", process.execPath]),
+    "/t",
+  );
+  assert.deepEqual(piOnly.extensions, []);
+  assert.equal(piOnly.baselinePi, "sh");
+  assert.equal(piOnly.candidatePi, process.execPath);
+  assert.deepEqual(
+    piOnly.cases,
+    ["fresh", "long", "long2x"],
+    "rewound/compacted cases do not silently join the default matrix",
+  );
+  const shaped = resolveOptions(
+    parseRunArgs([
+      "--baseline-pi",
+      "sh",
+      "--shape",
+      "compacted",
+      "--cases",
+      "rewound,rewound2x,compacted",
+    ]),
+    "/t",
+  );
+  assert.equal(shaped.shape, "compacted");
+  assert.deepEqual(shaped.cases, ["rewound", "rewound2x", "compacted"]);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-args-"));
+  try {
+    const f = path.join(dir, "bad-shape.json");
+    fs.writeFileSync(f, JSON.stringify({ shape: "bad" }));
+    assert.throws(
+      () =>
+        resolveOptions(
+          parseRunArgs(["--baseline-pi", "sh", "--config", f]),
+          "/t",
+        ),
+      /unknown fixture shape/,
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

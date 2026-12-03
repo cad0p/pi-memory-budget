@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   dedupeMappings,
   descendantsRssKb,
+  isProcessGoneCode,
   mappingKey,
   parsePsTable,
   parseSmaps,
@@ -230,6 +231,21 @@ test("procSmaps returns null for a gone process and refuses to guess on EACCES",
     // silently fall back to summed RSS (which is the number it corrects).
     assert.throws(() => procSmaps(1), /refusing to fall back to summed RSS/);
   }
+});
+
+test("procSmaps treats ESRCH like ENOENT: an exited pid is skipped, not an error", async () => {
+  if (process.platform !== "linux") return;
+  // ESRCH is what /proc/<pid>/smaps answers when the process died between the
+  // descendant enumeration and the read; that race failed the e2e on the CI
+  // runner (PR #13). The classification is pure, so pin both codes.
+  assert.equal(isProcessGoneCode("ESRCH"), true);
+  assert.equal(isProcessGoneCode("ENOENT"), true);
+  assert.equal(isProcessGoneCode("EACCES"), false);
+  assert.equal(isProcessGoneCode(undefined), false);
+  // And a pid that has really exited (already reaped here) must read as gone.
+  const child = spawn(process.execPath, ["-e", ""]);
+  await new Promise((r) => child.on("exit", r));
+  assert.equal(procSmaps(/** @type {number} */ (child.pid)), null);
 });
 
 test("readRss dedupes the file pages a node child shares with this process", async () => {

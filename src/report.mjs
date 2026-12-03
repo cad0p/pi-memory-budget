@@ -54,6 +54,23 @@ function metricLine(meta, reportOnly) {
   return "Checks use SUMMED RSS: every process in the subtree added up, file-backed pages counted once per process. The deduplicated metric (shared file-backed pages counted once, issue #10) needs /proc/<pid>/smaps and was not available for this run.";
 }
 
+/**
+ * Names the pi build(s) under comparison. pi-vs-pi runs keep the vanilla
+ * reference explicit instead of hiding it behind the single legacy piVersion.
+ * @param {Record<string, unknown>} meta
+ * @returns {string}
+ */
+function piLine(meta) {
+  const pi =
+    /** @type {{same?: boolean, reference?: {version?: string, command?: string}, candidate?: {version?: string, command?: string}} | undefined} */ (
+      meta.pi
+    );
+  if (pi && pi.same === false && pi.reference && pi.candidate) {
+    return `vanilla/baseline pi ${pi.reference.version ?? "unknown"} (${pi.reference.command ?? "unknown command"}), candidate pi ${pi.candidate.version ?? "unknown"} (${pi.candidate.command ?? "unknown command"})`;
+  }
+  return `pi ${String(meta.piVersion ?? "unknown")}`;
+}
+
 /** @param {{ heapUsedMb: number, heapTotalMb: number | null, externalMb: number, arrayBuffersMb: number } | null | undefined} d */
 function gcDiagCell(d) {
   return d
@@ -93,7 +110,7 @@ export function renderMarkdown(input) {
         : "INCONCLUSIVE";
   out.push(`## Memory budget: ${verdict}`, "");
   out.push(
-    `pi ${meta.piVersion}, ${meta.platform}, ${meta.runs} run(s) per configuration (median), ${meta.windowSec}s minimum window, steady = median of the settled ${meta.steadySec}s (range < 5 MB in the measured metric, settle capped at ${meta.settleMaxSec}s). Deltas are candidate minus vanilla pi in the same job, over the pi pid plus every descendant. Values in MB.`,
+    `${piLine(meta)}, ${meta.platform}, ${meta.runs} run(s) per configuration (median), ${meta.windowSec}s minimum window, steady = median of the settled ${meta.steadySec}s (range < 5 MB in the measured metric, settle capped at ${meta.settleMaxSec}s). Deltas are candidate minus vanilla pi in the same job, over the pi pid plus every descendant. Values in MB.`,
     "",
   );
   out.push(
@@ -107,7 +124,7 @@ export function renderMarkdown(input) {
     const agg = result.aggregates[c];
     if (!agg) continue;
     const checks = result.checks.filter(
-      (x) => x.case === c && x.id !== "growth2x",
+      (x) => x.case === c && x.key !== "growth2x",
     );
     out.push(`### Case: ${c}`, "");
     out.push(
@@ -153,18 +170,39 @@ export function renderMarkdown(input) {
         `| ${name} | ${settle} | ${a.steadyMb === null ? "not settled" : fmt(a.steadyMb)} | ${fmt(a.summedSteadyMb)} | ${spread} | ${fmt(a.spikeMb)} | ${fmt(a.summedSpikeMb)} | ${fmt(a.releasedMb)} | ${fmt(a.mainSteadyMb)} | ${fmt(a.childrenSteadyMb)} | ${fmt(a.maxGapMs, 0)} ms | ${tripleCell([a.anonSteadyMb, a.fileSteadyMb, a.shmemSteadyMb])} | ${tripleCell([a.anonSteadySpreadMb, a.fileSteadySpreadMb, a.shmemSteadySpreadMb])} | ${gcDiagCell(a.gcDiag)} |`,
       );
     }
+    const fixtures =
+      /** @type {Record<string, { bytes?: number } | undefined> | undefined} */ (
+        meta.fixtures
+      );
+    const fixture = fixtures?.[c];
+    const vanillaSteady = agg.vanilla?.steadyMb;
+    if (
+      fixture?.bytes !== undefined &&
+      vanillaSteady !== null &&
+      vanillaSteady !== undefined
+    ) {
+      const fixtureMb = fixture.bytes / 1048576;
+      out.push(
+        `MB retained per MB of session (vanilla): ${(vanillaSteady / fixtureMb).toFixed(2)} (informational; steady ${vanillaSteady.toFixed(1)} MB / ${fixtureMb.toFixed(1)} MB fixture).`,
+        "",
+      );
+    }
     out.push("");
   }
-  const growth = result.checks.find((x) => x.id === "growth2x");
-  if (growth) {
+  const growthChecks = result.checks.filter((x) => x.key === "growth2x");
+  if (growthChecks.length) {
     out.push("### Growth with session size", "");
     out.push(
-      "| Check | Delta long | Delta long2x | Growth | Budget | Result |",
+      "| Check | Delta 1x | Delta 2x | Growth | Budget | Result |",
       "|---|---:|---:|---:|---:|---|",
     );
-    out.push(
-      `| ${growth.label} | ${signed(growth.detail.deltaLong)} | ${signed(growth.detail.deltaLong2x)} | ${signed(growth.value)} | <= +${growth.limit} MB | ${statusCell(growth)} |`,
-    );
+    for (const growth of growthChecks) {
+      const d1 = growth.detail.deltaLong ?? growth.detail.delta1x;
+      const d2 = growth.detail.deltaLong2x ?? growth.detail.delta2x;
+      out.push(
+        `| ${growth.label} | ${signed(d1)} | ${signed(d2)} | ${signed(growth.value)} | <= +${growth.limit} MB | ${statusCell(growth)} |`,
+      );
+    }
     out.push("");
   }
   if (Number(meta.runs) < 3) {

@@ -511,3 +511,40 @@ test("growth is reported as SKIP (not silently absent) when only one long case r
     false,
   );
 });
+
+test("rewound cases get a steady check at 1x and the rewound growth analogue uses the growth2x budget", () => {
+  const r = evaluate(
+    {
+      rewound: { vanilla: [flat(500)], candidate: [flat(510)] },
+      rewound2x: { vanilla: [flat(900)], candidate: [flat(925)] },
+      compacted: { vanilla: [flat(420)], candidate: [flat(428)] },
+    },
+    opts,
+  );
+  const steady = get(r.checks, "steadyLong:rewound");
+  assert.equal(steady.value, 10);
+  assert.equal(steady.status, "PASS");
+  assert.equal(get(r.checks, "steadyLong:compacted").value, 8);
+  assert.equal(
+    r.checks.some((c) => c.id === "steadyLong:rewound2x"),
+    false,
+    "the 2x case is judged by growth, not duplicated as another steady check",
+  );
+  const growth = get(r.checks, "growthRewound2x");
+  assert.equal(growth.key, "growth2x", "same approved budget and waiver key");
+  assert.equal(growth.value, 15);
+  assert.equal(growth.limit, DEFAULT_BUDGETS.growth2x);
+  assert.equal(growth.status, "FAIL");
+  assert.equal(growth.detail.delta1x, 10);
+  assert.equal(growth.detail.delta2x, 25);
+});
+
+test("rewound growth is SKIP when only one rewound size ran", () => {
+  const r = evaluate(
+    { rewound: { vanilla: [flat(500)], candidate: [flat(510)] } },
+    opts,
+  );
+  const g = get(r.checks, "growthRewound2x");
+  assert.equal(g.status, "SKIP");
+  assert.match(g.note ?? "", /needs both cases rewound and rewound2x/);
+});

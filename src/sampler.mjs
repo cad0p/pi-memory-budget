@@ -213,10 +213,24 @@ export function dedupeMappings(procs) {
 }
 
 /**
- * smaps of one process. A process that is gone (ENOENT) is skipped, like
- * procStatus; anything else — EACCES on a process we may not inspect, a kernel
- * without smaps — throws: the deduplicated metric must not silently degrade to
- * summed RSS, which is the number it exists to correct.
+ * A /proc error code that means the process exited between enumeration and the
+ * read, not that the metric is unavailable. Both occur in practice on Linux:
+ * /proc/<pid>/smaps answers ENOENT when the directory is gone and ESRCH when
+ * the process is gone but the enumeration was taken earlier in the same tick
+ * (hit on the CI runner, PR #13: a process died mid-sample).
+ * @param {unknown} code
+ * @returns {boolean}
+ */
+export function isProcessGoneCode(code) {
+  return code === "ENOENT" || code === "ESRCH";
+}
+
+/**
+ * smaps of one process. A process that is gone (ENOENT or ESRCH, see
+ * isProcessGoneCode) is skipped, like procStatus; anything else — EACCES on a
+ * process we may not inspect, a kernel without smaps — throws: the
+ * deduplicated metric must not silently degrade to summed RSS, which is the
+ * number it exists to correct.
  * @param {number} pid
  * @returns {SmapsMapping[] | null}
  */
@@ -226,7 +240,7 @@ export function procSmaps(pid) {
     text = fs.readFileSync(`/proc/${pid}/smaps`, "utf8");
   } catch (e) {
     const code = /** @type {NodeJS.ErrnoException} */ (e).code;
-    if (code === "ENOENT") return null;
+    if (isProcessGoneCode(code)) return null;
     throw new Error(
       `cannot read /proc/${pid}/smaps (${code ?? String(e)}): the deduplicated RSS metric needs it, refusing to fall back to summed RSS silently`,
     );

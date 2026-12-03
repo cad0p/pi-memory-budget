@@ -169,3 +169,71 @@ test("markdown reports the per-run RSS breakdown and spread columns", () => {
     /\| vanilla \|.*249\.0 \/ 5\.3 \/ 0\.8 \| 18\.0 \/ 7\.5 \/ 0\.5 \|/,
   );
 });
+
+test("markdown reports vanilla MB retained per MB of session as information, not a check", () => {
+  const built = build(undefined);
+  const md = renderMarkdown({
+    ...built.input,
+    meta: {
+      ...meta,
+      fixtures: {
+        long: { bytes: 200 * 1048576, shape: "default" },
+        long2x: { bytes: 400 * 1048576, shape: "default" },
+      },
+    },
+  });
+  assert.match(
+    md,
+    /MB retained per MB of session \(vanilla\): 1\.25 \(informational; steady 250\.0 MB \/ 200\.0 MB fixture\)/,
+  );
+  assert.match(
+    md,
+    /MB retained per MB of session \(vanilla\): 0\.88 \(informational; steady 350\.0 MB \/ 400\.0 MB fixture\)/,
+  );
+  assert.equal(
+    built.input.result.checks.some((c) =>
+      c.label.includes("retained per MB of session"),
+    ),
+    false,
+    "informational line only: there is no hidden budget check",
+  );
+});
+
+test("markdown names both pi builds in a pi-vs-pi comparison and renders rewound growth", () => {
+  const { budgets, waivers } = resolveBudgets(undefined, undefined);
+  const measurements = {
+    rewound: { vanilla: [flat(500)], candidate: [flat(510)] },
+    rewound2x: { vanilla: [flat(900)], candidate: [flat(918)] },
+  };
+  const result = evaluate(measurements, { budgets, waivers, windowSec: 30 });
+  const md = renderMarkdown({
+    result,
+    budgets,
+    waivers,
+    meta: {
+      ...meta,
+      pi: {
+        same: false,
+        reference: { version: "1.7.0-stock", command: "node /stock/pi.js" },
+        candidate: { version: "1.7.0-lazy", command: "node /lazy/pi.js" },
+      },
+    },
+  });
+  assert.match(
+    md,
+    /vanilla\/baseline pi 1\.7\.0-stock \(node \/stock\/pi\.js\), candidate pi 1\.7\.0-lazy \(node \/lazy\/pi\.js\)/,
+  );
+  assert.match(
+    md,
+    /growth with rewound session size .*\| \+10\.0 \| \+18\.0 \| \+8\.0 \| <= \+5 MB \| FAIL \|/,
+  );
+  const rewound2xSection = md.match(
+    /### Case: rewound2x\n([\s\S]*?)(?=### |$)/,
+  );
+  assert.ok(rewound2xSection, "rewound2x case section");
+  assert.doesNotMatch(
+    rewound2xSection[1],
+    /growth with rewound session size/,
+    "the pair-wide growth check is not duplicated inside the 2x case table",
+  );
+});
