@@ -315,16 +315,18 @@ function createWriter(file, opts) {
   /**
    * One user turn plus 1-4 assistant steps and their tool results.
    * @param {string | null} [parent]
-   * @returns {{ userId: string, toolResultIds: string[] }}
+   * @param {(id: string) => void} [onToolResult] invoked immediately after each
+   *   tool result is written. Fixture format v1 drew its per-result `r() < 0.02`
+   *   labelable check at exactly that point, and the default shape must keep
+   *   that draw order for byte identity with v1 — see writeDefaultShape.
+   * @returns {{ userId: string }}
    */
-  const writeTurn = (parent) => {
+  const writeTurn = (parent, onToolResult) => {
     const userId = add(
       message({ role: "user", content: text(logInt(20, 2500)) }),
       "message:user",
       parent,
     );
-    /** @type {string[]} */
-    const toolResultIds = [];
     const steps = 1 + Math.floor(r() * 4);
     for (let s = 0; s < steps; s++) {
       const nCalls = r() < 0.15 ? 0 : 1 + Math.floor(r() * 3);
@@ -379,11 +381,11 @@ function createWriter(file, opts) {
           }),
           "message:toolResult",
         );
-        toolResultIds.push(id);
+        if (onToolResult) onToolResult(id);
       }
       if (nCalls === 0) break;
     }
-    return { userId, toolResultIds };
+    return { userId };
   };
 
   /** @param {number} turn */
@@ -554,13 +556,19 @@ function writeDefaultShape(w) {
         );
       }
     }
-    const written = w.writeTurn(parent);
+    // Byte-frozen: fixture format v1 drew the `r() < 0.02` labelable check
+    // inline, immediately after each tool result inside the turn. The hook has
+    // to fire at that exact point: deferring the draws to after the turn (or
+    // reordering anything else in this loop) changes every subsequent byte and
+    // silently makes long/long2x numbers incomparable across versions. Do not
+    // deduplicate or re-order this path without re-verifying the pinned sha256
+    // in test/fixture.test.mjs against origin/main's generator.
+    const written = w.writeTurn(parent, (id) => {
+      if (w.r() < 0.02) labelable.push(id);
+    });
     branchPoints.push(written.userId);
     if (branchPoints.length > 400) branchPoints.splice(0, 100);
     labelable.push(written.userId);
-    for (const id of written.toolResultIds) {
-      if (w.r() < 0.02) labelable.push(id);
-    }
     w.writeCustomNoise(turn);
     if (w.r() < 0.004) {
       // compaction: summary + prompt checkpoint; firstKeptEntryId keeps the
@@ -714,10 +722,15 @@ export function writeFixture(file, opts) {
  */
 export function fixturePath(dir, mb, seed, shape = "default") {
   assertFixtureShape(shape);
-  return path.join(
-    dir,
-    `session-v${FIXTURE_FORMAT}-${shape}-seed${seed}-${mb}mb.jsonl`,
-  );
+  // The default shape is byte-identical to the v1 generator, so it keeps the
+  // v1 cache key and existing caches stay valid. Only the new shapes get v2
+  // keys (there is no session-v2-default-*.jsonl: such a file would come from
+  // the brief window where default diverged, and must never be reused).
+  const name =
+    shape === "default"
+      ? `session-v1-seed${seed}-${mb}mb.jsonl`
+      : `session-v${FIXTURE_FORMAT}-${shape}-seed${seed}-${mb}mb.jsonl`;
+  return path.join(dir, name);
 }
 
 /**

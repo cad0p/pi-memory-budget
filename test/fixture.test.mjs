@@ -216,11 +216,40 @@ test("fixture is deterministic per seed and size, and the size is on target", ()
   );
 });
 
+test("default fixture is byte-identical to the v1 generator on origin/main", () => {
+  // Pin computed from origin/main's src/fixture.mjs (the generator before
+  // shapes existed), verified 2026-12-03: `writeFixture(f, { mb, seed: 1 })`.
+  // The long/long2x cases must measure the same bytes main produced, or every
+  // consumer's numbers silently shift with this change. If this test fails,
+  // the default shape diverged — do not ship that; see the byte-frozen note in
+  // writeDefaultShape.
+  const f = path.join(dir, "pin-1mb.jsonl");
+  const st = writeFixture(f, { mb: 1, seed: 1 });
+  assert.equal(
+    sha(f),
+    "85d75d7a1e923acaf5e90fe7d168eb0bee61d895dc89f3afdc04bca8dd10ec57",
+    "sha256 of the 1 MiB seed-1 default fixture must match the v1 generator",
+  );
+  assert.equal(st.bytes, 1076190);
+  assert.equal(st.entries, 433);
+  assert.equal(st.branches, 0);
+  const f3 = path.join(dir, "pin-3mb.jsonl");
+  const st3 = writeFixture(f3, { mb: 3, seed: 1 });
+  assert.equal(st3.bytes, 3176857);
+  assert.equal(st3.entries, 1581);
+  assert.equal(st3.branches, 1);
+});
+
 test("ensureFixture caches by seed and size and leaves no temp files", () => {
   const cache = path.join(dir, "cache");
   const first = ensureFixture(cache, 2, 4);
   assert.equal(first.generated, true);
   assert.equal(first.file, fixturePath(cache, 2, 4));
+  assert.equal(
+    path.basename(first.file),
+    "session-v1-seed4-2mb.jsonl",
+    "the default shape keeps the v1 cache key: existing caches stay valid",
+  );
   const second = ensureFixture(cache, 2, 4);
   assert.equal(second.generated, false);
   assert.equal(sha(first.file), sha(second.file));
