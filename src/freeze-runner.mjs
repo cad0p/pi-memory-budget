@@ -1,0 +1,202 @@
+// Runs one pi process with the freeze probe loaded and collects its events.
+
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import { sleep, stopChild, track } from "./child.mjs";
+import { buildPiArgs } from "./pi.mjs";
+import { PI_QUIET_ENV } from "./runner.mjs";
+
+/** The preload probe, passed to pi through NODE_OPTIONS=--import. */
+export const FREEZE_PROBE = fileURLToPath(
+  new URL("./freeze-probe.mjs", import.meta.url),
+);
+
+/**
+ * @typedef {object} FreezeEvent
+ * @property {number} t ms since the probe loaded
+ * @property {"startup" | "idle"} phase
+ * @property {string} kind "ready" | "phase" | "syncSpawn" | "asyncSpawn" | "bigSyncFs" | "block" | "summary"
+ * @property {string} [owner] attributed owner id, "pi-core", "node", "unknown" or "any"
+ * @property {string | null} [callSite] first frame inside the owner's root
+ * @property {number} [ms] duration for the sync counters, measured gap for a block
+ * @property {number | null} [cpuMs] main-thread CPU inside a measured gap
+ * @property {boolean} [spanning] a recorded sync call covered at least half the gap
+ * @property {boolean} [qualified] the block would count under the 75 ms gate rule
+ * @property {boolean} [overGate] the gap is over the 75 ms gate
+ * @property {number} [kb]
+ * @property {string} [api]
+ * @property {string} [command]
+ * @property {string} [path]
+ * @property {string} [ownerFrom]
+ * @property {string} [spanKind]
+ * @property {string} [spanApi]
+ * @property {string} [why]
+ * @property {string} [to]
+ * @property {number} [startupMs]
+ * @property {number} [samples]
+ * @property {number} [blocks]
+ * @property {number} [blocksDropped]
+ * @property {number} [pid]
+ */
+
+/**
+ * @typedef {object} FreezeSpec
+ * @property {{ command: string, args: string[] }} pi
+ * @property {string[]} extensions
+ * @property {string | null} sessionFile
+ * @property {string} cwd
+ * @property {NodeJS.ProcessEnv} env
+ * @property {string} outFile JSONL the probe appends its events to
+ * @property {{ id: string, root: string }[]} roots
+ * @property {string[]} piRoots
+ * @property {number} [idleMs] idle tail after the first RPC reply (default 2000)
+ * @property {number} [readyTimeoutMs] error when pi never answers (default 90000)
+ * @property {number} [bigFsKb] sync fs size threshold in KiB (default 256)
+ * @property {number} [sampleMs] probe's block sampler interval (default 10)
+ * @property {string[]} [extraArgs]
+ */
+
+/**
+ * @typedef {object} FreezeRun
+ * @property {FreezeEvent[]} events
+ * @property {string} stderrTail
+ * @property {number | null} readyMs first RPC reply, ms after spawn
+ * @property {number | null} exitT
+ * @property {number | null} pid
+ * @property {boolean} probed whether the probe announced itself
+ * @property {string} outFile
+ */
+
+/** A one-shot token: the probe deletes it, so node descendants are not probed. */
+function token() {
+  return `pmb-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
+}
+
+/**
+ * Runs one pi process and returns the probe's events.
+ * @param {FreezeSpec} spec
+ * @returns {Promise<FreezeRun>}
+ */
+export async function measureFreeze(spec) {
+  const idleMs = spec.idleMs ?? 2000;
+  const readyTimeoutMs = spec.readyTimeoutMs ?? 90000;
+  const args = [
+    ...spec.pi.args,
+    ...buildPiArgs({
+      extensions: spec.extensions,
+      sessionFile: spec.sessionFile,
+      extraArgs: spec.extraArgs,
+    }),
+  ];
+  const arm = token();
+  const env = {
+    ...PI_QUIET_ENV,
+    // Transpile cost is cache-state dependent; counts are not, but a uniform
+    // cost keeps the advisory timings comparable between runs.
+    JITI_FS_CACHE: "false",
+    ...spec.env,
+    NODE_OPTIONS: [spec.env?.NODE_OPTIONS, `--import=${FREEZE_PROBE}`]
+      .filter(Boolean)
+      .join(" "),
+    PMB_FREEZE_TOKEN: arm,
+    PMB_FREEZE_OUT: spec.outFile,
+    PMB_FREEZE_ROOTS: JSON.stringify(spec.roots),
+    PMB_FREEZE_PI_ROOTS: JSON.stringify(spec.piRoots),
+    PMB_FREEZE_BIG_FS_KB: String(spec.bigFsKb ?? 256),
+    PMB_FREEZE_SAMPLE_MS: String(spec.sampleMs ?? 10),
+  };
+  fs.rmSync(spec.outFile, { force: true });
+  const child = spawn(spec.pi.command, args, {
+    cwd: spec.cwd,
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+    detached: true,
+  });
+  track(child);
+  const t0 = performance.now();
+  let exited = false;
+  /** @type {number | null} */
+  let exitT = null;
+  /** @type {Error | null} */
+  let spawnError = null;
+  child.on("error", (e) => {
+    spawnError = e;
+    exited = true;
+  });
+  child.on("exit", () => {
+    exited = true;
+    exitT = (performance.now() - t0) / 1000;
+  });
+  child.stdin?.on("error", () => {});
+
+  let stderrTail = "";
+  child.stderr?.on("data", (d) => {
+    stderrTail = (stderrTail + d).slice(-4000);
+  });
+
+  /** @type {number | null} */
+  let readyMs = null;
+  let buf = "";
+  child.stdout?.on("data", (d) => {
+    if (readyMs !== null) return;
+    buf = (buf + d).slice(-65536);
+    if (!buf.includes('"response"')) return;
+    for (const line of buf.split("\n")) {
+      if (!line.includes('"response"')) continue;
+      try {
+        if (JSON.parse(line).type !== "response") continue;
+      } catch {
+        continue;
+      }
+      readyMs = performance.now() - t0;
+      break;
+    }
+  });
+
+  let seq = 0;
+  const pinger = setInterval(() => {
+    if (exited) return;
+    const id = `pmb-${++seq}`;
+    child.stdin?.write(`${JSON.stringify({ id, type: "get_state" })}\n`);
+  }, 100);
+
+  const deadline = t0 + readyTimeoutMs + idleMs + 15000;
+  try {
+    while (readyMs === null && !exited && performance.now() < deadline)
+      await sleep(20);
+    if (spawnError) throw spawnError;
+    if (readyMs === null)
+      throw new Error(
+        `pi did not answer RPC get_state within ${readyTimeoutMs} ms${exited ? ` (exited after ${((exitT ?? 0) * 1000).toFixed(0)} ms)` : ""}\n${stderrTail}`,
+      );
+    // Idle tail: everything an extension does after session_start is reported
+    // in the idle phase, never mixed into startup.
+    const tailEnd = performance.now() + idleMs;
+    while (!exited && performance.now() < tailEnd) await sleep(20);
+  } finally {
+    clearInterval(pinger);
+    await stopChild(child);
+  }
+  /** @type {FreezeEvent[]} */
+  const events = [];
+  if (fs.existsSync(spec.outFile)) {
+    for (const line of fs.readFileSync(spec.outFile, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        events.push(JSON.parse(line));
+      } catch {
+        // a truncated last line after a SIGKILL is expected, not an error
+      }
+    }
+  }
+  return {
+    events,
+    stderrTail,
+    readyMs,
+    exitT,
+    pid: child.pid ?? null,
+    probed: events.some((e) => e.kind === "ready"),
+    outFile: spec.outFile,
+  };
+}

@@ -1,0 +1,192 @@
+// Runs the freeze matrix (scenario x configuration x run) sequentially: never
+// more than one pi process at a time, exactly like the memory run.
+
+import fs from "node:fs";
+import path from "node:path";
+import { ensureFixture } from "./fixture.mjs";
+import {
+  BLOCK_ADVISORY_MS,
+  BLOCK_GATE_MS,
+  freezeDelta,
+  medianSummary,
+  summarizeFreeze,
+} from "./freeze.mjs";
+import { extensionRoots, piRoots } from "./freeze-roots.mjs";
+import { measureFreeze } from "./freeze-runner.mjs";
+import { piVersion, resolvePi } from "./pi.mjs";
+import { measurePlatform } from "./platform.mjs";
+import { runSetup } from "./setup.mjs";
+
+/**
+ * @typedef {object} FreezeOptions
+ * @property {string[]} extensions absolute
+ * @property {string} cwd
+ * @property {Record<string, string>} env
+ * @property {Record<string, string>} setup case -> command ("*" = every case)
+ * @property {("fresh" | "resume")[]} scenarios
+ * @property {number} runs
+ * @property {number} sessionMb
+ * @property {number} seed
+ * @property {import("./fixture.mjs").FixtureShape} shape
+ * @property {string | undefined} pi
+ * @property {string[]} piArgs
+ * @property {string} fixturesDir
+ * @property {number} idleMs
+ * @property {number} bigFsKb
+ * @property {number} sampleMs
+ */
+
+/**
+ * @typedef {object} FreezeHooks
+ * @property {(msg: string) => void} [log]
+ * @property {typeof measureFreeze} [measure] injectable for tests
+ */
+
+/**
+ * @typedef {object} FreezeResult
+ * @property {Record<string, { candidate: import("./freeze.mjs").FreezeSummary, vanilla: import("./freeze.mjs").FreezeSummary, runs: { candidate: import("./freeze.mjs").FreezeSummary[], vanilla: import("./freeze.mjs").FreezeSummary[] } }>} scenarios
+ * @property {Record<string, ReturnType<typeof freezeDelta>>} deltas
+ * @property {Record<string, unknown>} meta
+ */
+
+/**
+ * @param {FreezeOptions} o
+ * @param {FreezeHooks} [hooks]
+ * @returns {Promise<FreezeResult>}
+ */
+export async function runFreeze(o, hooks = {}) {
+  const log = hooks.log ?? (() => {});
+  const measure = hooks.measure ?? measureFreeze;
+  const pi = resolvePi({ pi: o.pi, cwd: o.cwd });
+  const version = await piVersion(pi, o.cwd);
+  log(`pi ${version} (${pi.source}: ${pi.command})`);
+
+  const roots = extensionRoots(o.extensions);
+  const piDirs = piRoots(pi, o.cwd);
+  log(
+    `owners: ${roots.map((r) => r.id).join(", ") || "(none)"}; pi core: ${piDirs.join(", ") || "(matched by path shape)"}`,
+  );
+
+  /** @type {Record<string, string | null>} */
+  const sessions = {};
+  for (const scenario of o.scenarios) {
+    if (scenario === "fresh") {
+      sessions[scenario] = null;
+      continue;
+    }
+    const t = Date.now();
+    const { file, generated } = ensureFixture(
+      o.fixturesDir,
+      o.sessionMb,
+      o.seed,
+      o.shape,
+    );
+    log(
+      `fixture ${scenario}: ${file} (${(fs.statSync(file).size / 1048576).toFixed(0)} MiB, shape ${o.shape}, ${generated ? `generated in ${((Date.now() - t) / 1000).toFixed(1)}s` : "cached"})`,
+    );
+    sessions[scenario] = file;
+  }
+
+  fs.mkdirSync(o.fixturesDir, { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(o.fixturesDir, "freeze-"));
+  /** @type {FreezeResult["scenarios"]} */
+  const scenarios = {};
+  try {
+    for (const scenario of o.scenarios) {
+      /** @type {Record<"candidate" | "vanilla", import("./freeze.mjs").FreezeSummary[]>} */
+      const collected = { candidate: [], vanilla: [] };
+      for (let run = 1; run <= o.runs; run++) {
+        for (const name of /** @type {const} */ (["vanilla", "candidate"])) {
+          const extensions = name === "candidate" ? o.extensions : [];
+          let sessionFile = null;
+          const src = sessions[scenario];
+          if (src) {
+            // The session copy and the probe's event file must never share a
+            // name: the runner clears the event file before it spawns pi.
+            sessionFile = path.join(
+              workDir,
+              `${scenario}-${name}-${run}.session.jsonl`,
+            );
+            fs.copyFileSync(src, sessionFile, fs.constants.COPYFILE_FICLONE);
+          }
+          const setup = o.setup[scenario] ?? o.setup["*"];
+          const env = { ...process.env, ...o.env };
+          if (setup)
+            await runSetup(setup, o.cwd, {
+              ...env,
+              PMB_CASE: scenario,
+              PMB_CONFIG: name,
+              PMB_RUN: String(run),
+              PMB_SESSION_FILE: sessionFile ?? "",
+            });
+          log(
+            `run ${run}/${o.runs} scenario=${scenario} config=${name} (idle tail ${o.idleMs} ms)`,
+          );
+          const r = await measure({
+            pi,
+            extensions,
+            sessionFile,
+            cwd: o.cwd,
+            env,
+            outFile: path.join(
+              workDir,
+              `${scenario}-${name}-${run}.events.jsonl`,
+            ),
+            roots,
+            piRoots: piDirs,
+            idleMs: o.idleMs,
+            bigFsKb: o.bigFsKb,
+            sampleMs: o.sampleMs,
+            extraArgs: o.piArgs,
+          });
+          const s = summarizeFreeze(r.events, { idleCutMs: r.readyMs });
+          if (!s.probeReady) {
+            throw new Error(
+              `the freeze probe did not load in the ${name} run of ${scenario}: no probe event, so no count can be trusted\n${r.stderrTail}`,
+            );
+          }
+          collected[name].push(s);
+          log(
+            `  ready ${s.startupMs === null ? "n/a" : `${s.startupMs.toFixed(0)} ms`}, startup syncSpawn ${s.startup.syncSpawn} asyncSpawn ${s.startup.asyncSpawn} bigSyncFs ${s.startup.bigSyncFs}, idle syncSpawn ${s.idle.syncSpawn}, blocks ${s.blocks.over20} over 20 ms / ${s.blocks.over75} over 75 ms (max ${s.blocks.maxMs.toFixed(0)} ms)`,
+          );
+          if (sessionFile) fs.rmSync(sessionFile, { force: true });
+        }
+      }
+      scenarios[scenario] = {
+        candidate: medianSummary(collected.candidate),
+        vanilla: medianSummary(collected.vanilla),
+        runs: collected,
+      };
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+
+  /** @type {Record<string, ReturnType<typeof freezeDelta>>} */
+  const deltas = {};
+  for (const [scenario, s] of Object.entries(scenarios))
+    deltas[scenario] = freezeDelta(s.candidate, s.vanilla);
+
+  const meta = {
+    piVersion: version,
+    piSource: pi.source,
+    piCommand: { command: pi.command, args: pi.args },
+    platform: `${measurePlatform()}-${process.arch}, node ${process.version}`,
+    scenarios: o.scenarios,
+    runs: o.runs,
+    idleMs: o.idleMs,
+    bigFsKb: o.bigFsKb,
+    sampleMs: o.sampleMs,
+    blockGateMs: BLOCK_GATE_MS,
+    blockAdvisoryMs: BLOCK_ADVISORY_MS,
+    sessionMb: o.sessionMb,
+    seed: o.seed,
+    shape: o.shape,
+    extensions: o.extensions,
+    owners: roots.map((r) => ({ id: r.id, root: r.root })),
+    piRoots: piDirs,
+    cwd: o.cwd,
+    generatedAt: new Date().toISOString(),
+  };
+  return { scenarios, deltas, meta };
+}

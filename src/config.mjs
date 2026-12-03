@@ -113,9 +113,10 @@ export function loadConfigFile(file) {
  * against the file's directory.
  * @param {import("./args.mjs").RunOptions} cli
  * @param {string} tmpdir
+ * @param {{ runs?: number }} [defaults] subcommand defaults, below a config value
  * @returns {ResolvedOptions}
  */
-export function resolveOptions(cli, tmpdir) {
+export function resolveOptions(cli, tmpdir, defaults = {}) {
   const cfgPath = cli.config ? path.resolve(cli.config) : undefined;
   const cfg = cfgPath ? loadConfigFile(cfgPath) : {};
   const cfgDir = cfgPath ? path.dirname(cfgPath) : process.cwd();
@@ -179,7 +180,7 @@ export function resolveOptions(cli, tmpdir) {
     cwd,
     env,
     setup,
-    runs: cli.runs ?? cfg.runs ?? 3,
+    runs: cli.runs ?? cfg.runs ?? defaults.runs ?? 3,
     window: cli.window ?? cfg.window ?? 30,
     steadySeconds: cli.steadySeconds ?? cfg.steadySeconds ?? 10,
     settleMax: cli.settleMax ?? cfg.settleMax ?? 120,

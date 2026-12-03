@@ -28,3 +28,20 @@ Every pi extension must stay within strict memory budgets compared with vanilla 
 - **What is measured:** deduplicated RSS of the pi process plus every descendant — anonymous RSS of each process plus each file mapping counted once across the tree, so a forked node child is not charged the node binary pi already maps (summed RSS is reported next to it). An extension cannot hide memory in a spawned helper. Measured after a quiescence wait (stable for 10 s, capped at `--settle-max` 120 s), with every pi process running `--expose-gc` and a GC harness so steady is retained memory, not uncollected garbage. An INCONCLUSIVE verdict (release could not be observed, never-settled reference, or vanilla's own run-to-run spread larger than the budget) fails the job like a FAIL and needs a human look, not a waiver.
 - **macOS is report-only:** it has no `/proc/<pid>/smaps`, so it cannot compute the deduplicated number. A macOS run prints the same report with `REPORT-ONLY` checks and exits 0; the gate is the `ubuntu-latest` job.
 - **Reading the numbers:** medians of 3 runs; RSS noise is a few MB but tens of MB on big sessions. A result within 5 MB of a budget deserves a rerun with `--runs 5` before a verdict.
+
+## Freeze budget (report-only until the gate lands)
+
+A pi extension must not block the main thread. `pi-memory-budget freeze` counts the events that freeze the TUI instead of timing them, so the result does not move when the machine is loaded:
+
+| Counter | Meaning |
+|---|---|
+| `syncSpawn` | `spawnSync`/`execSync`/`execFileSync` on the main thread |
+| `asyncSpawn` | async subprocesses started |
+| `bigSyncFs` | synchronous fs reads/writes at or above 256 KiB |
+
+- `startup` is everything up to the first RPC reply (module load, factories, `session_start`, `resources_discover`); anything after it is `idle` and reported separately. A count is attributed to the extension whose `-e` path (or a dependency under its `node_modules`) is on the stack; `pi-core`, `node` and `unknown` events are reported and never charged to an extension.
+- The event loop is sampled too: a gap of 20-75 ms is advisory, and a gap over 75 ms is a qualified block only when the main thread's own CPU covered at least half of it or a counted sync call spans it.
+- **CI:** add a `freeze-check` step next to the memory one, running `pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --report freeze-report.md --json freeze-report.json` on `ubuntu-latest`, and put `freeze-report.md` in the job summary. In this step the command is report-only and exits 0 once it measured everything; the budget section with hard-zero defaults (`syncSpawn` = 0 in startup, no qualified block over 75 ms, no module re-evaluation) arrives in the next step of the plan, and the PR that lands it flips the job to a gate.
+- **Scheduled check:** because a regression can arrive with a pi release rather than as a change in this repo, the repo also carries a scheduled workflow modelled on pi-subagents-tintinweb's `upstream-probe.yml` (cron plus `workflow_dispatch`, a cache key per pi version and SHA, an alarm step that files one issue with the failing step and its log tail and closes it when a later run passes). Treat it as a notification, not a build gate.
+- **Fixtures before review:** prove each counter is non-vacuous with a fixture extension that violates it (`execSync` in `session_start`, a synchronous 2 MiB write, a 100 ms busy loop) and a run that shows the count going from 0 to the expected number while a clean fixture stays at 0.
+- **A count is not a duration:** a fix that makes the block shorter is not a fix; move the call off the main thread or drop it. Waivers are for counts that are provably unavoidable, with an issue link.

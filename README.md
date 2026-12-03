@@ -128,6 +128,57 @@ The omitted side falls back to the normal `--pi` resolution. *Vanilla* is the ba
 - `setup` (a command, or case name or `*` mapped to a command) runs with `sh -c` in `--cwd` before every pi process, with `PMB_CASE`, `PMB_CONFIG` (vanilla, candidate, baseline), `PMB_RUN` and `PMB_SESSION_FILE` in its environment.
 - A **waiver** marks a budget as justified. It needs a non-empty reason and is reported as `WAIVED (would FAIL): <reason>` with the measured value, never skipped silently. Raising a limit in `budgets` is the other option; a waiver keeps the original limit visible.
 
+## Freeze checks (report-only, step 1)
+
+`pi-memory-budget freeze` counts the events that freeze the TUI, per extension and per phase, instead of timing them: a count does not move when the machine is loaded, a duration does. Every regression we found was a countable shape before it was a stable timing — a `spawnSync` on the main thread at distill spawn, ~30 forks per `session_start` in autopatch, a 892 KB sync read per session in pi-fallback-provider.
+
+```bash
+pnpm exec pi-memory-budget freeze \
+  --extension ./extensions/my-ext/index.ts \
+  --config budget.json --report freeze-report.md --json freeze-report.json
+```
+
+The probe is preloaded into pi with `NODE_OPTIONS=--import` before any extension module is evaluated, armed by a one-shot token that it deletes before pi's own code runs (so node processes pi spawns are never probed), and writes one JSON line per event as it happens. Counted in this step:
+
+| Counter | What it counts |
+|---|---|
+| `syncSpawn` | `spawnSync`, `execSync`, `execFileSync` on the main thread (all three: node's exec family does not call the exported `spawnSync`) |
+| `asyncSpawn` | async subprocesses started, from node's `tracing:child_process.spawn:start` channel |
+| `bigSyncFs` | `readFileSync`/`writeFileSync`/`appendFileSync`/`copyFileSync`/`readSync`/`writeSync` at or above `--big-fs-kb` (default 256 KiB) |
+
+Phases: `startup` ends at the first RPC `get_state` reply (pi answers only after sessions are bound), so it covers module load, factories, `session_start` and `resources_discover`; everything after it is `idle` and reported separately, never mixed into startup. An event's owner is the nearest `package.json` directory of the `-e` path it came from, its `node_modules` included (a dependency's cost belongs to its user); events with no extension frame are reported as `pi-core`, `node` or `unknown` and are never charged to an extension.
+
+The probe also samples the event loop (default every 10 ms, `--sample-ms`) and bands the gaps: 20-75 ms is **advisory**, and a gap over 75 ms is a **qualified block** only when the main thread's own CPU covered at least half of it, or a counted sync call spans it. 75 ms is the owner-approved gate, from perception research: under 20 ms is imperceptible, about 80 ms is where detection starts, 160 ms is reliably noticed. Blocks are recorded here; the gate that reads them lands in a later step.
+
+Scenarios: `fresh` (`--no-session`) and `resume` (a copy of a generated session fixture). Each scenario runs vanilla pi and the candidate pi sequentially, never concurrently, without the GC harness (its forced major GCs would trip the block sampler), offline and with the same isolation flags as the memory run.
+
+```bash
+pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] [--runs <n>]
+  [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
+  [--seed <n>] [--shape <default|rewound|compacted>] [--pi <cmd>] [--pi-arg <arg>]
+  [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>]
+```
+
+**This step is measurement only**: no budget, no waiver, no nonzero exit for a count — the report says `## Freeze check: REPORT-ONLY` and exits 0 once it measured everything, and exits 2 if a probe did not load (no probe event means no count can be trusted). Every counted class is proven non-vacuous in the e2e suite by a fixture extension that violates exactly that class (`test/fixtures/freeze/`): `execSync` in a TypeScript `session_start`, an async `execFile`, a 2 MiB `writeFileSync` plus its read back, a 400 ms busy loop, and fixtures that must count nothing.
+
+Not in this step (see the approved plan in the vault): the `freeze` budget section with hard-zero defaults, `--record`, waivers and exit-code gating; module re-evaluations; provider registrations; identical rewrites; long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution.
+
+### Freezing regressions in CI
+
+A consumer repo runs the freeze check in the same job as its memory check, on every pull request:
+
+```yaml
+- name: Freeze check
+  run: >
+    pnpm exec pi-memory-budget freeze
+    --extension ./extensions/my-ext/index.ts
+    --config budget.json --report freeze-report.md --json freeze-report.json
+- if: always()
+  run: cat freeze-report.md >> "$GITHUB_STEP_SUMMARY"
+```
+
+and, because public-repo CI is free and a regression can arrive with a pi release rather than as a change in the repo, it also carries a scheduled workflow modelled on pi-subagents-tintinweb's `upstream-probe.yml`: a cron trigger plus `workflow_dispatch`, one label (`freeze-probe`), a cache key per pi version and SHA, the probe body in its own steps, and an alarm step that files one issue (or comments on the open ones) with the failing step and its log tail, and closes it when a later run passes. The scheduled run is a notification, not a build gate.
+
 ## Reading the report
 
 ```

@@ -1,0 +1,5 @@
+{
+  "name": "fx-freeze",
+  "private": true,
+  "description": "Fixture extensions for the freeze checks: each one violates exactly one counted class, so a count of 0 is provably not vacuous."
+}

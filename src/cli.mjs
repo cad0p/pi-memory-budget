@@ -4,9 +4,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { parseFixtureArgs, parseRunArgs, USAGE, UsageError } from "./args.mjs";
+import {
+  parseFixtureArgs,
+  parseFreezeArgs,
+  parseRunArgs,
+  USAGE,
+  UsageError,
+} from "./args.mjs";
 import { resolveOptions } from "./config.mjs";
 import { writeFixture } from "./fixture.mjs";
+import { runFreeze } from "./freeze-orchestrate.mjs";
+import { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
 import { runBudget } from "./orchestrate.mjs";
 import { renderJson, renderMarkdown } from "./report.mjs";
 import { installCleanupHooks } from "./runner.mjs";
@@ -45,6 +53,87 @@ export async function main(argv) {
       process.stdout.write(
         `${a.out}: ${(st.bytes / 1048576).toFixed(1)} MiB, ${st.entries} entries, ${st.branches} branch points, shape ${st.shape}, active branch ${(st.activeBranchBytes / 1048576).toFixed(2)} MiB of ${(st.bytes / 1048576).toFixed(2)} MiB (${(st.activeBranchRatio * 100).toFixed(1)}%)\n`,
       );
+      return 0;
+    }
+    if (cmd === "freeze") {
+      const a = parseFreezeArgs(rest);
+      if (a.help) {
+        process.stdout.write(USAGE);
+        return 0;
+      }
+      installCleanupHooks();
+      // The freeze run reads the same budget.json (extensions, cwd, env, setup,
+      // pi, session size) but has its own run count: counts are deterministic.
+      const o = resolveOptions(
+        {
+          extensions: a.extensions,
+          baselineExtensions: [],
+          config: a.config,
+          cwd: a.cwd,
+          env: a.env,
+          runs: a.runs,
+          window: undefined,
+          steadySeconds: undefined,
+          settleMax: undefined,
+          settleMin: undefined,
+          sessionMb: a.sessionMb,
+          cases: undefined,
+          seed: a.seed,
+          shape: a.shape,
+          pi: a.pi,
+          baselinePi: undefined,
+          candidatePi: undefined,
+          piArgs: a.piArgs,
+          report: a.report,
+          json: a.json,
+          fixturesDir: a.fixturesDir,
+          noGc: true,
+          quiet: a.quiet,
+        },
+        os.tmpdir(),
+        { runs: 1 },
+      );
+      fs.mkdirSync(o.fixturesDir, { recursive: true });
+      const log = a.quiet
+        ? () => {}
+        : (/** @type {string} */ m) =>
+            process.stderr.write(`[pi-memory-budget freeze] ${m}\n`);
+      const result = await runFreeze(
+        {
+          extensions: o.extensions,
+          cwd: o.cwd,
+          env: o.env,
+          setup: o.setup,
+          scenarios: a.scenarios,
+          runs: o.runs,
+          sessionMb: o.sessionMb,
+          seed: o.seed,
+          shape: o.shape,
+          pi: o.pi,
+          piArgs: o.piArgs,
+          fixturesDir: o.fixturesDir,
+          idleMs: a.idleMs,
+          bigFsKb: a.bigFsKb,
+          sampleMs: a.sampleMs,
+        },
+        { log },
+      );
+      const md = renderFreezeMarkdown({ result });
+      if (a.report) {
+        fs.mkdirSync(path.dirname(path.resolve(a.report)), { recursive: true });
+        fs.writeFileSync(a.report, md);
+      }
+      if (a.json) {
+        fs.mkdirSync(path.dirname(path.resolve(a.json)), { recursive: true });
+        fs.writeFileSync(
+          a.json,
+          `${JSON.stringify(renderFreezeJson({ result }), null, 2)}\n`,
+        );
+      }
+      process.stdout.write(md);
+      // Report-only: counts decide nothing in this step, so a run that measured
+      // everything exits 0 even with nonzero counts. A probe that did not load
+      // throws above and exits 2.
       return 0;
     }
     if (cmd === "run") {

@@ -1,46 +1,22 @@
 // Spawns pi in RPC mode, samples its RSS and pings it, and cleans up.
 
 import { spawn } from "node:child_process";
+import {
+  installCleanupHooks,
+  killAll,
+  sleep,
+  stopChild,
+  track,
+} from "./child.mjs";
 import { buildPiArgs } from "./pi.mjs";
 import { hasSmaps } from "./platform.mjs";
 import { readRss } from "./sampler.mjs";
 import { metricValue, summarize } from "./stats.mjs";
 
-/** @type {Set<import("node:child_process").ChildProcess>} */
-const live = new Set();
-let hooksInstalled = false;
-
-/** @param {import("node:child_process").ChildProcess} child @param {NodeJS.Signals} sig */
-function killGroup(child, sig) {
-  if (child.pid === undefined) return;
-  try {
-    process.kill(-child.pid, sig); // pi is spawned detached: its own process group
-  } catch {
-    try {
-      child.kill(sig);
-    } catch {
-      // already gone
-    }
-  }
-}
-
-/** Kills every pi process still alive. Safe to call repeatedly. */
-export function killAll() {
-  for (const c of live) killGroup(c, "SIGKILL");
-}
-
-/** Installs exit and signal hooks once, so no pi process is orphaned. */
-export function installCleanupHooks() {
-  if (hooksInstalled) return;
-  hooksInstalled = true;
-  process.on("exit", killAll);
-  for (const sig of /** @type {const} */ (["SIGINT", "SIGTERM", "SIGHUP"])) {
-    process.on(sig, () => {
-      killAll();
-      process.exit(sig === "SIGINT" ? 130 : 143);
-    });
-  }
-}
+// Re-exported for the CLI and callers that only know runner.mjs; the
+// implementation lives in child.mjs so the freeze run shares exactly the same
+// lifecycle rules (one tracked set, group kill, bounded stop).
+export { installCleanupHooks, killAll };
 
 /** Env that keeps pi off the network, set for every configuration alike. */
 export const PI_QUIET_ENV = Object.freeze({
@@ -81,9 +57,6 @@ export function parseGcDiag(stderr) {
     return null;
   }
 }
-
-/** @param {number} ms */
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Cap on how far past --window a run extends to make a pending release observable. */
 export const RELEASE_EXTEND_CAP_SEC = 60;
@@ -178,7 +151,7 @@ export async function measureRun(spec) {
     stdio: ["pipe", "pipe", "pipe"],
     detached: true,
   });
-  live.add(child);
+  track(child);
   const t0 = performance.now();
   let exited = false;
   /** @type {number | null} */
@@ -359,36 +332,6 @@ export async function measureRun(spec) {
     };
   } finally {
     clearInterval(pinger);
-    await stop(child);
+    await stopChild(child);
   }
-}
-
-/** @param {import("node:child_process").ChildProcess} child */
-async function stop(child) {
-  try {
-    child.stdin?.end();
-  } catch {
-    // ignore
-  }
-  killGroup(child, "SIGTERM");
-  const deadline = Date.now() + 5000;
-  while (
-    child.exitCode === null &&
-    child.signalCode === null &&
-    Date.now() < deadline
-  )
-    await sleep(50);
-  if (child.exitCode === null && child.signalCode === null) {
-    killGroup(child, "SIGKILL");
-    const d2 = Date.now() + 3000;
-    while (
-      child.exitCode === null &&
-      child.signalCode === null &&
-      Date.now() < d2
-    )
-      await sleep(50);
-  }
-  // also take down any straggler in the group (extension child processes)
-  killGroup(child, "SIGKILL");
-  live.delete(child);
 }

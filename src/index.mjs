@@ -1,4 +1,4 @@
-export { parseFixtureArgs, parseRunArgs } from "./args.mjs";
+export { parseFixtureArgs, parseFreezeArgs, parseRunArgs } from "./args.mjs";
 export {
   aggregate,
   DEFAULT_BUDGETS,
@@ -13,6 +13,19 @@ export {
   FIXTURE_SHAPES,
   writeFixture,
 } from "./fixture.mjs";
+export {
+  BLOCK_ADVISORY_MS,
+  BLOCK_GATE_MS,
+  FREEZE_COUNTERS,
+  freezeDelta,
+  medianSummary,
+  summarizeFreeze,
+} from "./freeze.mjs";
+export { runFreeze } from "./freeze-orchestrate.mjs";
+export { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
+export { extensionRoot, extensionRoots, piRoots } from "./freeze-roots.mjs";
+export { FREEZE_PROBE, measureFreeze } from "./freeze-runner.mjs";
+export { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
 export { runBudget } from "./orchestrate.mjs";
 export { GC_HARNESS } from "./pi.mjs";
 export { hasSmaps, measurePlatform } from "./platform.mjs";

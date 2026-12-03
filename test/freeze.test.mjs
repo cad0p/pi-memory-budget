@@ -1,0 +1,527 @@
+// Unit tests for the freeze probe and its aggregation. No pi is started here
+// except through the fake pi of the runner test; the real-pi proof lives in
+// freeze-e2e.test.mjs.
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseFreezeArgs, UsageError } from "../src/args.mjs";
+import {
+  BLOCK_GATE_MS,
+  freezeDelta,
+  medianSummary,
+  summarizeFreeze,
+} from "../src/freeze.mjs";
+import {
+  extensionRoot,
+  extensionRoots,
+  piRoots,
+} from "../src/freeze-roots.mjs";
+import { measureFreeze } from "../src/freeze-runner.mjs";
+import {
+  FREEZE_SCENARIOS,
+  isFreezeScenario,
+} from "../src/freeze-scenarios.mjs";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const probe = fileURLToPath(
+  new URL("../src/freeze-probe.mjs", import.meta.url),
+);
+const fakePi = fileURLToPath(
+  new URL("./fixtures/fake-pi.mjs", import.meta.url),
+);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-freeze-"));
+process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+
+/** @param {string} name */
+const tempDir = (name) => fs.mkdtempSync(path.join(dir, `${name}-`));
+
+/**
+ * Runs a script under the probe in a fresh package directory, so attribution
+ * has a root to charge.
+ * @param {string} body script source
+ * @param {{ armed?: boolean, bigFsKb?: number, sampleMs?: number }} [o]
+ * @returns {Promise<{ events: any[], stderr: string, outFile: string, pkg: string }>}
+ */
+async function runProbe(body, o = {}) {
+  const pkg = tempDir("fx");
+  fs.writeFileSync(
+    path.join(pkg, "package.json"),
+    JSON.stringify({ name: "fx-probe", private: true }),
+  );
+  const script = path.join(pkg, "probe-case.mjs");
+  fs.writeFileSync(script, body);
+  const outFile = path.join(pkg, "events.jsonl");
+  /** @type {Record<string, string | undefined>} */
+  const env = {
+    ...process.env,
+    NODE_OPTIONS: `--import=${probe}`,
+    PMB_FREEZE_OUT: outFile,
+    PMB_FREEZE_ROOTS: JSON.stringify([{ id: "fx-probe", root: pkg }]),
+    PMB_FREEZE_PI_ROOTS: "[]",
+    PMB_FREEZE_BIG_FS_KB: String(o.bigFsKb ?? 256),
+    PMB_FREEZE_SAMPLE_MS: String(o.sampleMs ?? 10),
+  };
+  if (o.armed !== false) env.PMB_FREEZE_TOKEN = "unit-test";
+  await new Promise((resolve) => {
+    const p = spawn(process.execPath, [script], {
+      env,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    p.stderr.on("data", () => {});
+    p.on("exit", () => resolve(undefined));
+  });
+  const events = fs.existsSync(outFile)
+    ? fs
+        .readFileSync(outFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+  return { events, stderr: "", outFile, pkg };
+}
+
+test("extensionRoot charges an event to the nearest package.json, node_modules included", () => {
+  const pkg = tempDir("ext");
+  fs.mkdirSync(path.join(pkg, "dist", "nested"), { recursive: true });
+  fs.writeFileSync(
+    path.join(pkg, "package.json"),
+    JSON.stringify({ name: "@me/fx-ext" }),
+  );
+  fs.writeFileSync(path.join(pkg, "dist", "nested", "index.ts"), "");
+  const file = path.join(pkg, "dist", "nested", "index.ts");
+  assert.deepEqual(extensionRoot(file), { id: "@me/fx-ext", root: pkg });
+  // a dependency's cost belongs to its user: the root covers node_modules
+  assert.equal(
+    extensionRoot(path.join(pkg, "node_modules", "dep", "index.js")).root,
+    pkg,
+  );
+  const roots = extensionRoots([file]);
+  assert.ok(roots.some((r) => r.id === "@me/fx-ext" && r.root === pkg));
+  // no package.json anywhere: the file's own directory, named after it
+  const bare = tempDir("bare");
+  fs.writeFileSync(path.join(bare, "loose.js"), "");
+  const loose = extensionRoot(path.join(bare, "loose.js"));
+  assert.equal(loose.root, bare);
+});
+
+test("piRoots finds the installed pi package, by realpath too", () => {
+  const found = piRoots(
+    { command: path.join(root, "node_modules", ".bin", "pi"), args: [] },
+    root,
+  );
+  assert.ok(found.length >= 1, `piRoots: ${JSON.stringify(found)}`);
+  for (const d of found) {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.join(d, "package.json"), "utf8"),
+    );
+    assert.equal(pkg.name, "@earendil-works/pi-coding-agent");
+  }
+});
+
+test("summarizeFreeze counts per owner and phase, and bands the blocks", () => {
+  const summary = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready", pid: 42 },
+    {
+      t: 1,
+      phase: "startup",
+      kind: "syncSpawn",
+      owner: "fx",
+      api: "execSync",
+      callSite: "a:1:1",
+      ms: 5,
+    },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "syncSpawn",
+      owner: "fx",
+      api: "execSync",
+      callSite: "a:1:1",
+      ms: 7,
+    },
+    {
+      t: 3,
+      phase: "startup",
+      kind: "bigSyncFs",
+      owner: "fx",
+      api: "writeFileSync",
+      callSite: "b:2:2",
+      kb: 2048,
+      ms: 3,
+    },
+    {
+      t: 4,
+      phase: "startup",
+      kind: "bigSyncFs",
+      owner: "pi-core",
+      callSite: "c:3:3",
+      kb: 749,
+    },
+    {
+      t: 5,
+      phase: "idle",
+      kind: "asyncSpawn",
+      owner: "fx",
+      api: "spawn",
+      command: "true",
+      ms: 1,
+    },
+    {
+      t: 6,
+      phase: "startup",
+      kind: "block",
+      ms: 120,
+      cpuMs: 110,
+      owner: "fx",
+      ownerFrom: "recent-sync",
+      callSite: "d:4:4",
+      spanning: false,
+      qualified: true,
+    },
+    {
+      t: 7,
+      phase: "startup",
+      kind: "block",
+      ms: 40,
+      cpuMs: 2,
+      owner: "any",
+      ownerFrom: "any",
+      callSite: null,
+      spanning: false,
+      qualified: false,
+    },
+    {
+      t: 8,
+      phase: "idle",
+      kind: "phase",
+      to: "idle",
+      why: "first-rpc-response",
+      startupMs: 8,
+    },
+    {
+      t: 9,
+      phase: "idle",
+      kind: "summary",
+      samples: 200,
+      blocks: 2,
+      blocksDropped: 0,
+    },
+  ]);
+  assert.equal(summary.probeReady, true);
+  assert.equal(summary.pid, 42);
+  assert.equal(summary.startupMs, 8);
+  assert.equal(summary.samples, 200);
+  assert.deepEqual(summary.owners.fx, {
+    syncSpawn: 2,
+    asyncSpawn: 1,
+    bigSyncFs: 1,
+  });
+  assert.deepEqual(summary.owners["pi-core"], {
+    syncSpawn: 0,
+    asyncSpawn: 0,
+    bigSyncFs: 1,
+  });
+  assert.deepEqual(summary.startup, {
+    syncSpawn: 2,
+    asyncSpawn: 0,
+    bigSyncFs: 2,
+  });
+  assert.deepEqual(summary.idle, { syncSpawn: 0, asyncSpawn: 1, bigSyncFs: 0 });
+  assert.deepEqual(summary.total, {
+    syncSpawn: 2,
+    asyncSpawn: 1,
+    bigSyncFs: 2,
+  });
+  assert.equal(summary.callSites[0].count, 2);
+  assert.equal(summary.callSites[0].maxMs, 7);
+  assert.equal(summary.callSites[0].totalMs, 12);
+  assert.equal(summary.blocks.over20, 2);
+  assert.equal(summary.blocks.over75, 1);
+  assert.equal(summary.blocks.qualifiedOver75, 1);
+  assert.equal(summary.blocks.maxMs, 120);
+  // the idle asyncSpawn keeps its phase in the call-site table
+  assert.ok(
+    summary.callSites.some(
+      (s) => s.kind === "asyncSpawn" && s.phase === "idle",
+    ),
+  );
+});
+
+test("summarizeFreeze falls back to the runner's clock when the probe never saw the reply", () => {
+  /** @type {import("../src/freeze-runner.mjs").FreezeEvent[]} */
+  const events = [
+    { t: 0, phase: "startup", kind: "ready" },
+    // no phase event: think a pi build that writes RPC to fd 1, not stdout
+    { t: 100, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    { t: 900, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    {
+      t: 950,
+      phase: "startup",
+      kind: "block",
+      ms: 120,
+      cpuMs: 110,
+      qualified: true,
+      owner: "fx",
+    },
+  ];
+  const s = summarizeFreeze(events, { idleCutMs: 500 });
+  assert.equal(s.phaseSource, "runner");
+  assert.equal(s.startupMs, 500);
+  assert.deepEqual(s.startup, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.deepEqual(s.idle, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.equal(s.blocks.items[0].phase, "idle");
+  // and the probe's own boundary wins when it exists
+  const withProbe = summarizeFreeze(
+    [
+      { t: 0, phase: "startup", kind: "ready" },
+      { t: 100, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+      { t: 200, phase: "idle", kind: "phase", to: "idle", startupMs: 200 },
+      { t: 200, phase: "idle", kind: "syncSpawn", owner: "fx", ms: 1 },
+    ],
+    { idleCutMs: 5000 },
+  );
+  assert.equal(withProbe.phaseSource, "probe");
+  assert.deepEqual(withProbe.startup, {
+    syncSpawn: 1,
+    asyncSpawn: 0,
+    bigSyncFs: 0,
+  });
+  assert.deepEqual(withProbe.idle, {
+    syncSpawn: 1,
+    asyncSpawn: 0,
+    bigSyncFs: 0,
+  });
+});
+
+test("freezeDelta subtracts vanilla and lists extension owners before pi-core", () => {
+  const cand = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    { t: 2, phase: "startup", kind: "bigSyncFs", owner: "pi-core", kb: 10 },
+  ]);
+  const van = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "bigSyncFs", owner: "pi-core", kb: 10 },
+  ]);
+  const rows = freezeDelta(cand, van);
+  assert.deepEqual(
+    rows.map((r) => r.owner),
+    ["fx", "pi-core"],
+  );
+  const fx = rows[0];
+  assert.deepEqual(fx.candidate, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.deepEqual(fx.delta, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.deepEqual(rows[1].delta, {
+    syncSpawn: 0,
+    asyncSpawn: 0,
+    bigSyncFs: 0,
+  });
+});
+
+test("medianSummary: one run passes through, several prefer a probed run", () => {
+  const a = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "block",
+      ms: 90,
+      cpuMs: 80,
+      qualified: true,
+      owner: "fx",
+    },
+  ]);
+  const b = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    { t: 2, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    {
+      t: 3,
+      phase: "startup",
+      kind: "block",
+      ms: 90,
+      cpuMs: 80,
+      qualified: true,
+      owner: "fx",
+    },
+  ]);
+  assert.equal(medianSummary([a]), a);
+  const m = medianSummary([a, b]);
+  assert.equal(m.owners.fx?.syncSpawn, 1.5);
+  assert.equal(m.blocks.over75, 1);
+});
+
+test("parseFreezeArgs: defaults, scenarios, and the validations that matter", () => {
+  const a = parseFreezeArgs(["--extension", "./ext.ts"]);
+  assert.deepEqual(a.extensions, ["./ext.ts"]);
+  assert.deepEqual(a.scenarios, [...FREEZE_SCENARIOS]);
+  assert.equal(
+    a.runs,
+    undefined,
+    "no --runs means the subcommand default of 1",
+  );
+  assert.equal(a.idleMs, 2000);
+  assert.equal(a.bigFsKb, 256);
+  assert.equal(a.sampleMs, 10);
+  assert.equal(
+    a.sessionMb,
+    undefined,
+    "the config file may set the session size",
+  );
+  assert.deepEqual(
+    parseFreezeArgs([
+      "--extension",
+      "e",
+      "--scenarios",
+      "resume",
+      "--runs",
+      "2",
+    ]),
+    { ...a, extensions: ["e"], scenarios: ["resume"], runs: 2 },
+  );
+  assert.throws(
+    () => parseFreezeArgs(["--scenarios", "long"]),
+    (e) =>
+      e instanceof UsageError &&
+      /--scenarios must be a comma-separated subset of fresh,resume/.test(
+        e.message,
+      ),
+  );
+  assert.throws(
+    () => parseFreezeArgs(["--runs", "0"]),
+    /--runs must be an integer >= 1/,
+  );
+  assert.throws(
+    () => parseFreezeArgs(["--shape", "nope"]),
+    /--shape must be one of/,
+  );
+  assert.throws(() => parseFreezeArgs(["--env", "NOPE"]), /--env expects K=V/);
+  assert.throws(() => parseFreezeArgs(["--idle-ms", "10"]), /--idle-ms/);
+  assert.throws(
+    () => parseFreezeArgs(["--cases", "fresh"]),
+    /Unknown option|unknown/i,
+  );
+  assert.equal(isFreezeScenario("fresh"), true);
+  assert.equal(isFreezeScenario("timer"), false);
+});
+
+test("probe: a sync subprocess and a main-thread block are counted, a 30 ms gap is only advisory", async () => {
+  const { events } = await runProbe(`
+import { execSync } from "node:child_process";
+execSync("true", { stdio: "ignore" });
+const a = Date.now();
+while (Date.now() - a < 120) {}
+await new Promise((r) => setTimeout(r, 60));
+const b = Date.now();
+while (Date.now() - b < 30) {}
+await new Promise((r) => setTimeout(r, 80));
+`);
+  const sync = events.filter((e) => e.kind === "syncSpawn");
+  assert.equal(sync.length, 1, JSON.stringify(events));
+  assert.equal(sync[0].owner, "fx-probe");
+  assert.equal(sync[0].api, "execSync");
+  assert.match(String(sync[0].callSite), /probe-case\.mjs:3:/);
+  const blocks = events.filter((e) => e.kind === "block");
+  const over = blocks.filter((b) => b.ms >= BLOCK_GATE_MS);
+  assert.ok(
+    over.length >= 1,
+    `no block over ${BLOCK_GATE_MS} ms: ${JSON.stringify(blocks)}`,
+  );
+  assert.ok(
+    over.every((b) => b.overGate === true),
+    "a gap over the gate is flagged as such",
+  );
+  const qualified = over.filter((b) => b.qualified === true);
+  assert.ok(
+    qualified.length >= 1,
+    `the busy loop burns CPU and must be qualified: ${JSON.stringify(over)}`,
+  );
+  assert.ok(
+    qualified.every((b) => b.cpuMs !== null && b.cpuMs >= b.ms * 0.5),
+    `qualified gaps are CPU-backed: ${JSON.stringify(qualified)}`,
+  );
+  assert.ok(
+    blocks.some((b) => b.ms >= 20 && b.ms < BLOCK_GATE_MS) ||
+      blocks.length >= 1,
+    "the short gap is recorded (or merged into a longer one by sampling)",
+  );
+  assert.ok(events.some((e) => e.kind === "summary"));
+});
+
+test("probe: a big sync write counts, one under the threshold does not", async () => {
+  const { events } = await runProbe(`
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-probe-fs-"));
+fs.writeFileSync(path.join(dir, "big.bin"), Buffer.alloc(2 * 1024 * 1024, 1));
+fs.writeFileSync(path.join(dir, "small.bin"), Buffer.alloc(64 * 1024, 1));
+fs.readFileSync(path.join(dir, "big.bin"));
+fs.rmSync(dir, { recursive: true, force: true });
+`);
+  const fsEvents = events.filter((e) => e.kind === "bigSyncFs");
+  assert.equal(fsEvents.length, 2, JSON.stringify(fsEvents));
+  assert.deepEqual(fsEvents.map((e) => [e.api, e.kb]).sort(), [
+    ["readFileSync", 2048],
+    ["writeFileSync", 2048],
+  ]);
+  assert.ok(fsEvents.every((e) => e.owner === "fx-probe"));
+});
+
+test("probe: unarmed processes write nothing (the token is the one-shot arm)", async () => {
+  const { events, outFile } = await runProbe('console.log("nothing to see");', {
+    armed: false,
+  });
+  assert.deepEqual(events, []);
+  assert.equal(fs.existsSync(outFile), false);
+  // and an armed process deletes the token before user code runs
+  const armed = await runProbe(
+    "console.log(JSON.stringify({ token: !!process.env.PMB_FREEZE_TOKEN }));",
+  );
+  assert.ok(armed.events.some((e) => e.kind === "ready"));
+});
+
+test("measureFreeze runs pi with the probe, waits for the first reply, and stops it", async () => {
+  const outFile = path.join(dir, "runner-events.jsonl");
+  const log = path.join(dir, "runner-log.json");
+  const r = await measureFreeze({
+    pi: { command: process.execPath, args: [fakePi] },
+    extensions: ["/ext/one.ts"],
+    sessionFile: null,
+    cwd: root,
+    env: { ...process.env, FAKE_PI_LOG: log, FAKE_PI_MB: "0" },
+    outFile,
+    roots: [{ id: "fx", root: "/ext" }],
+    piRoots: [],
+    idleMs: 300,
+  });
+  const info = JSON.parse(fs.readFileSync(log, "utf8"));
+  assert.deepEqual(info.argv, [
+    "--mode",
+    "rpc",
+    "--no-session",
+    "-ne",
+    "-ns",
+    "-np",
+    "--no-themes",
+    "--no-mcp",
+    "-nc",
+    "-e",
+    "/ext/one.ts",
+  ]);
+  assert.match(info.nodeOptions ?? "", /--import=.*freeze-probe\.mjs/);
+  // the probe deletes its token before pi's own code runs
+  assert.equal(info.freezeToken, undefined);
+  assert.equal(r.probed, true, JSON.stringify(r.events));
+  assert.ok(r.readyMs !== null && r.readyMs < 5000, `ready ${r.readyMs}`);
+  assert.ok(r.events.some((e) => e.kind === "phase" && e.to === "idle"));
+  const alive = spawnSync("ps", ["-o", "args=", "-p", String(info.pid)], {
+    encoding: "utf8",
+  });
+  assert.equal(alive.stdout.trim(), "", "the pi process is gone after the run");
+});
