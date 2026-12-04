@@ -17,8 +17,20 @@ export const FREEZE_GATE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
   "bigSyncFs",
+  "identicalRewrites",
+  "longLivedTimers",
+  "providerRegistrations",
+  "providerState",
+  "snapshotRebuilds",
+  "moduleEvals",
+  "moduleReEvals",
   "qualifiedBlocks",
 ]);
+
+/** The per-owner counters (everything but the scenario-level block row). */
+export const FREEZE_OWNER_COUNTERS = Object.freeze(
+  FREEZE_GATE_COUNTERS.filter((c) => c !== "qualifiedBlocks"),
+);
 
 /**
  * The never-acceptable class: 0 unless the extension declares otherwise.
@@ -352,12 +364,14 @@ export function measureStartup(result, scenario, thresholds, repeat = 2) {
   /** @type {Record<string, GateCounts>} */
   const byOwner = {};
   for (const row of result.deltas[scenario]?.startup ?? []) {
-    byOwner[row.owner] = {
-      syncSpawn: row.delta.syncSpawn,
-      asyncSpawn: row.delta.asyncSpawn,
-      bigSyncFs: row.delta.bigSyncFs,
+    const counts = /** @type {GateCounts} */ ({
+      ...row.delta,
+      syncSpawn: row.delta.syncSpawn ?? 0,
+      asyncSpawn: row.delta.asyncSpawn ?? 0,
+      bigSyncFs: row.delta.bigSyncFs ?? 0,
       qualifiedBlocks: 0,
-    };
+    });
+    byOwner[row.owner] = counts;
   }
   const blocks = s ? confirmedBlocks(result, scenario, repeat) : null;
   return {
@@ -577,9 +591,7 @@ export function evaluateFreeze(result, config) {
     const owners = [...new Set([...extensionOwners, ANY_OWNER])];
     for (const owner of owners) {
       const counters =
-        owner === ANY_OWNER
-          ? ["qualifiedBlocks"]
-          : ["syncSpawn", "asyncSpawn", "bigSyncFs"];
+        owner === ANY_OWNER ? ["qualifiedBlocks"] : FREEZE_OWNER_COUNTERS;
       const counts =
         owner === ANY_OWNER
           ? measured.any
@@ -799,9 +811,25 @@ export function recordFreeze(file, raw, result, config) {
         !ownersOf(result).some((o) => o.id === owner)
       )
         continue;
-      want(owner, "syncSpawn", counts.syncSpawn);
-      want(owner, "asyncSpawn", counts.asyncSpawn);
-      want(owner, "bigSyncFs", counts.bigSyncFs);
+      for (const counter of FREEZE_OWNER_COUNTERS) {
+        const value = counts[counter] ?? 0;
+        // The three base counters keep recording their 0 (a stale maximum
+        // left behind would keep the gate allowing a count the extension no
+        // longer has). A step-3/4 counter is recorded only when the run counted
+        // one, or when it was already declared and can be tightened: writing 0
+        // for every counter the run never measured would bury the diff that
+        // --record exists to make reviewable.
+        const base =
+          counter === "syncSpawn" ||
+          counter === "asyncSpawn" ||
+          counter === "bigSyncFs";
+        if (
+          value !== 0 ||
+          base ||
+          config.expect[owner]?.[scenario]?.[counter] !== undefined
+        )
+          want(owner, counter, value);
+      }
     }
     // A block count is the one number whose meaning depends on the host. A run
     // that saw a block but could not confirm it measured no maximum, so there is

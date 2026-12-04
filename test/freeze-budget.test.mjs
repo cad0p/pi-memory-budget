@@ -81,6 +81,21 @@ function candidateEvents(c = {}, o = {}) {
       kb: 300,
       ms: o.bigFsMs ?? 0,
     });
+  // Every other counted class, one event each: a step-3/4 counter must reach
+  // the gate the same way the three base ones do.
+  const allCounts = /** @type {Record<string, number>} */ (c);
+  for (const counter of [
+    "identicalRewrites",
+    "longLivedTimers",
+    "providerRegistrations",
+    "providerState",
+    "snapshotRebuilds",
+    "moduleEvals",
+    "moduleReEvals",
+  ]) {
+    for (let i = 0; i < (allCounts[counter] ?? 0); i++)
+      ev.push({ t: 4.2, phase: "startup", kind: counter, owner: "fx", ms: 1 });
+  }
   for (let i = 0; i < (o.blocks ?? 0); i++)
     ev.push({
       t: 4.5,
@@ -278,6 +293,13 @@ test("freeze config: defaults, thresholds and the sections it accepts", () => {
     "syncSpawn",
     "asyncSpawn",
     "bigSyncFs",
+    "identicalRewrites",
+    "longLivedTimers",
+    "providerRegistrations",
+    "providerState",
+    "snapshotRebuilds",
+    "moduleEvals",
+    "moduleReEvals",
     "qualifiedBlocks",
   ]);
 });
@@ -963,5 +985,45 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a step-3/4 counter gates: undeclared non-zero FAILs, declared PASSes", () => {
+  const counters = [
+    "identicalRewrites",
+    "longLivedTimers",
+    "providerRegistrations",
+    "providerState",
+    "snapshotRebuilds",
+    "moduleEvals",
+    "moduleReEvals",
+  ];
+  for (const counter of counters) {
+    const undeclared = evaluateFreeze(resultOf({ [counter]: 1 }), cfg({}));
+    const row = undeclared.checks.find(
+      (c) => c.owner === "fx" && c.counter === counter,
+    );
+    assert.ok(
+      row,
+      `${counter} produced no check: ${JSON.stringify(undeclared.checks)}`,
+    );
+    assert.equal(row.status, "FAIL", counter);
+    assert.match(String(row.note), /declare the expected count/);
+    const declared = evaluateFreeze(
+      resultOf({ [counter]: 1 }),
+      cfg({
+        defaults: {},
+        expect: { fx: { fresh: { [counter]: 1 } } },
+      }),
+    );
+    const ok = declared.checks.find(
+      (c) => c.owner === "fx" && c.counter === counter,
+    );
+    assert.equal(
+      ok?.status,
+      "PASS",
+      `${counter}: ${JSON.stringify(declared.checks)}`,
+    );
+    assert.equal(declared.verdict, "PASS");
   }
 });

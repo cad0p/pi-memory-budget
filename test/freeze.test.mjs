@@ -67,6 +67,9 @@ async function runProbe(body, o = {}) {
     PMB_FREEZE_PI_ROOTS: "[]",
     PMB_FREEZE_BIG_FS_KB: String(o.bigFsKb ?? 256),
     PMB_FREEZE_SAMPLE_MS: String(o.sampleMs ?? 10),
+    // C4 compares writes inside the fixture package only; the probe's own
+    // events file is written with writeSync, which C4 does not wrap.
+    PMB_FREEZE_C4_ROOTS: JSON.stringify([pkg]),
   };
   if (o.armed !== false) env.PMB_FREEZE_TOKEN = "unit-test";
   await new Promise((resolve) => {
@@ -750,4 +753,62 @@ test("measureFreeze runs pi with the probe, waits for the first reply, and stops
     encoding: "utf8",
   });
   assert.equal(alive.stdout.trim(), "", "the pi process is gone after the run");
+});
+
+test("C4: an identical rewrite is counted once, a changed one is not", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const file = path.join(import.meta.dirname, "cache.json");
+    fs.writeFileSync(file, "same");
+    fs.writeFileSync(file, "same");
+    fs.writeFileSync(file, "different");
+    fs.writeFileSync(file, "changed-again");
+  `);
+  const rewrites = events.filter((e) => e.kind === "identicalRewrites");
+  assert.equal(rewrites.length, 1, JSON.stringify(rewrites));
+  assert.equal(rewrites[0].owner, "fx-probe");
+  assert.match(String(rewrites[0].callSite), /probe-case\.mjs:\d+:\d+$/);
+  assert.match(String(rewrites[0].path), /cache\.json$/);
+  assert.equal(rewrites[0].sizeBytes, 4);
+});
+
+test("C4: a write outside the configured roots is not compared", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const file = path.join(import.meta.dirname, "..", "outside.json");
+    fs.writeFileSync(file, "same");
+    fs.writeFileSync(file, "same");
+  `);
+  assert.equal(events.filter((e) => e.kind === "identicalRewrites").length, 0);
+});
+
+test("C9: long timers still armed at the end of the phase are counted, cleared ones are not", async () => {
+  const { events } = await runProbe(`
+    // unref: the timer must stay armed for the count, without holding the
+    // test process open for a minute (the probe must not change timer semantics)
+    setInterval(() => {}, 60000).unref();
+    const gone = setTimeout(() => {}, 60000);
+    clearTimeout(gone);
+    setTimeout(() => {}, 5);
+  `);
+  const timers = events.filter((e) => e.kind === "longLivedTimers");
+  assert.equal(timers.length, 1, JSON.stringify(timers));
+  assert.equal(timers[0].owner, "fx-probe");
+  assert.equal(timers[0].api, "setInterval");
+  assert.equal(timers[0].ms, 60000);
+  assert.match(String(timers[0].callSite), /probe-case\.mjs:\d+:\d+$/);
+});
+
+test("the probe's timer seam fires armed timers once inside a timer phase", async () => {
+  const { events } = await runProbe(`
+    const seam = globalThis[Symbol.for("pmb.freeze.probe")];
+    let fired = 0;
+    setInterval(() => { fired++; }, 60000).unref();
+    await seam.fireTimers(20);
+    if (fired !== 1) throw new Error("fired " + fired);
+  `);
+  const phases = events.filter((e) => e.kind === "phase").map((e) => e.to);
+  assert.deepEqual(phases, ["timer", "idle"]);
 });

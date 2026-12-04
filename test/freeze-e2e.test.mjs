@@ -122,6 +122,47 @@ test(
 );
 
 test(
+  "an identical rewrite and a long-lived interval are counted",
+  { skip, timeout: 600000 },
+  () => {
+    const c4dir = fs.mkdtempSync(path.join(dir, "c4-"));
+    try {
+      const r = runFreeze(
+        [
+          "--extension",
+          fx("ext-rewrite-timer.js"),
+          "--env",
+          `PMB_E2E_C4_DIR=${c4dir}`,
+        ],
+        { PMB_FREEZE_C4_EXTRA: c4dir },
+      );
+      assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+      const counts = ownerCounts(r.json, "fx-freeze");
+      assert.equal(
+        counts.identicalRewrites,
+        1,
+        `the second write has identical bytes: ${JSON.stringify(counts)}\n${r.md}`,
+      );
+      assert.equal(
+        counts.longLivedTimers,
+        1,
+        `the 60 s interval is still armed when startup closes: ${JSON.stringify(counts)}\n${r.md}`,
+      );
+      assert.equal(counts.syncSpawn, 0);
+      assert.equal(counts.asyncSpawn, 0);
+      assert.equal(counts.bigSyncFs, 0);
+      const site = r.json.scenarios.fresh.candidate.callSites.find(
+        (/** @type {any} */ s) => s.kind === "identicalRewrites",
+      );
+      assert.match(String(site.callSite), /ext-rewrite-timer\.js:\d+:\d+$/);
+      assert.equal(site.phase, "startup");
+    } finally {
+      fs.rmSync(c4dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
   "an async subprocess in session_start is counted as asyncSpawn",
   { skip, timeout: 600000 },
   () => {
@@ -225,7 +266,7 @@ test(
     });
     assert.match(
       r.md,
-      /No sync subprocess, async subprocess or large sync fs operation was counted/,
+      /No sync subprocess, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted/,
     );
   },
 );

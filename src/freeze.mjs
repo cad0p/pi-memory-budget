@@ -4,12 +4,31 @@
 // owner. Counts do not move with machine load; durations are advisory. See the
 // approved plan open-source/github/pi-memory-budget/plans/2026-12-03-deterministic-freeze-checks.
 
-/** The counted event classes of step 1. */
+/**
+ * The counted event classes. The first three are step 1, `identicalRewrites`
+ * and `longLivedTimers` are step 3, and the pi-internal counters are step 4.
+ *
+ * A count is stored under the counter's own key and, like every counter, only
+ * once an event was attributed to it: a run that measured nothing carries the
+ * three base keys, and the report reads a missing key as 0. That is what keeps
+ * a summary stable between a run that measured a new class and one that did
+ * not, and it keeps the JSON honest ("absent" and "0" both mean no event was
+ * counted; the base keys are emitted for every summary for readability).
+ */
 export const FREEZE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
   "bigSyncFs",
+  "identicalRewrites",
+  "longLivedTimers",
+  "providerRegistrations",
+  "providerState",
+  "snapshotRebuilds",
+  "moduleEvals",
+  "moduleReEvals",
 ]);
+
+/** @typedef {typeof FREEZE_COUNTERS[number]} FreezeCounter */
 
 /** Owners that are not extensions: reported, never charged to a consumer. */
 export const NON_EXTENSION_OWNERS = Object.freeze([
@@ -27,7 +46,7 @@ const MAX_BLOCK_ITEMS = 50;
 
 /**
  * @typedef {import("./freeze-runner.mjs").FreezeEvent} FreezeEvent
- * @typedef {{ syncSpawn: number, asyncSpawn: number, bigSyncFs: number }} Counts
+ * @typedef {Record<string, number> & { syncSpawn: number, asyncSpawn: number, bigSyncFs: number }} Counts
  * @typedef {object} CallSite
  * @property {string} owner
  * @property {string} kind
@@ -91,9 +110,14 @@ const MAX_BLOCK_ITEMS = 50;
 /** One row of a per-phase candidate-minus-vanilla comparison.
  * @typedef {{ owner: string, phase: string, candidate: Counts, vanilla: Counts, delta: Counts }} FreezeDeltaRow */
 
-/** @returns {Counts} */
-function zero() {
+/** The three base counters every summary carries. @returns {Counts} */
+export function zeroCounts() {
   return { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 };
+}
+
+/** @param {Record<string, number>} bucket @param {string} counter @param {number} [by] */
+function bump(bucket, counter, by = 1) {
+  bucket[counter] = (bucket[counter] ?? 0) + by;
 }
 
 /**
@@ -123,9 +147,9 @@ export function summarizeFreeze(events, opts = {}) {
   const owners = {};
   /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
   const ownersByPhase = { startup: {}, idle: {} };
-  const total = zero();
-  const startup = zero();
-  const idle = zero();
+  const total = zeroCounts();
+  const startup = zeroCounts();
+  const idle = zeroCounts();
   /** @type {Map<string, CallSite>} */
   const sites = new Map();
   const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
@@ -194,14 +218,18 @@ export function summarizeFreeze(events, opts = {}) {
     const owner = e.owner ?? "unknown";
     let bucket = owners[owner];
     if (!bucket) {
-      bucket = zero();
+      bucket = zeroCounts();
       owners[owner] = bucket;
     }
-    const which = /** @type {"syncSpawn" | "asyncSpawn" | "bigSyncFs"} */ (
-      e.kind
-    );
-    bucket[which] += 1;
-    total[which] += 1;
+    const which = e.kind;
+    // A phase-end summary event carries how many timers were still armed
+    // (`count`), not one event per timer: incrementing by 1 would turn "2
+    // timers still armed" into "one long-lived timer".
+    const by =
+      which === "longLivedTimers" && typeof e.count === "number" ? e.count : 1;
+    if (by <= 0) continue;
+    bump(bucket, which, by);
+    bump(total, which, by);
     const phase = phaseOf(e);
     // A sync call at or over the gate IS a block: its own duration is the gap,
     // measured directly, so no sampler and no scheduler can hide it. Counted
@@ -228,12 +256,11 @@ export function summarizeFreeze(events, opts = {}) {
     const byPhase = ownersByPhase[phase];
     let phaseBucket = byPhase[owner];
     if (!phaseBucket) {
-      phaseBucket = zero();
+      phaseBucket = zeroCounts();
       byPhase[owner] = phaseBucket;
     }
-    phaseBucket[which] += 1;
-    if (phase === "startup") startup[which] += 1;
-    else idle[which] += 1;
+    bump(phaseBucket, which, by);
+    bump(phase === "startup" ? startup : idle, which, by);
     const key = `${owner}\u0000${which}\u0000${phase}\u0000${e.callSite ?? ""}`;
     let site = sites.get(key);
     if (!site) {
@@ -346,18 +373,22 @@ export function freezeDelta(candidate, vanilla, phase) {
   return [...names]
     .sort((a, b) => order(a) - order(b) || a.localeCompare(b))
     .map((owner) => {
-      const c = cSide[owner] ?? zero();
-      const v = vSide[owner] ?? zero();
+      const c = cSide[owner] ?? zeroCounts();
+      const v = vSide[owner] ?? zeroCounts();
+      /** @type {Counts} */
+      const delta = zeroCounts();
+      // Extra counters are added only when either side counted one, so a
+      // summary that measured none of them keeps the three base keys.
+      for (const counter of FREEZE_COUNTERS) {
+        const d = (c[counter] ?? 0) - (v[counter] ?? 0);
+        if (counter in delta || d !== 0) delta[counter] = d;
+      }
       return {
         owner,
         phase,
         candidate: { ...c },
         vanilla: { ...v },
-        delta: {
-          syncSpawn: c.syncSpawn - v.syncSpawn,
-          asyncSpawn: c.asyncSpawn - v.asyncSpawn,
-          bigSyncFs: c.bigSyncFs - v.bigSyncFs,
-        },
+        delta,
       };
     });
 }
@@ -388,11 +419,7 @@ export function aggregateRuns(runs) {
   /** @type {Record<string, Counts>} */
   const owners = {};
   for (const name of new Set(use.flatMap((r) => Object.keys(r.owners)))) {
-    owners[name] = worstCounts(
-      use.map(
-        (r) => r.owners[name] ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
-      ),
-    );
+    owners[name] = worstCounts(use.map((r) => r.owners[name] ?? zeroCounts()));
   }
   /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
   const ownersByPhase = { startup: {}, idle: {} };
@@ -401,14 +428,7 @@ export function aggregateRuns(runs) {
       use.flatMap((r) => Object.keys(r.ownersByPhase?.[phase] ?? {})),
     )) {
       ownersByPhase[phase][name] = worstCounts(
-        use.map(
-          (r) =>
-            r.ownersByPhase?.[phase]?.[name] ?? {
-              syncSpawn: 0,
-              asyncSpawn: 0,
-              bigSyncFs: 0,
-            },
-        ),
+        use.map((r) => r.ownersByPhase?.[phase]?.[name] ?? zeroCounts()),
       );
     }
   }
@@ -554,13 +574,14 @@ function maxBand(bands) {
  * @param {Counts[]} list @returns {Counts}
  */
 function worstCounts(list) {
-  /** @param {"syncSpawn" | "asyncSpawn" | "bigSyncFs"} k */
-  const worst = (k) => Math.max(0, ...list.map((c) => Number(c[k] ?? 0)));
-  return {
-    syncSpawn: worst("syncSpawn"),
-    asyncSpawn: worst("asyncSpawn"),
-    bigSyncFs: worst("bigSyncFs"),
-  };
+  /** @type {Counts} */
+  const out = zeroCounts();
+  const seen = new Set(list.flatMap((c) => Object.keys(c)));
+  for (const counter of FREEZE_COUNTERS) {
+    if (!seen.has(counter) && !(counter in out)) continue;
+    out[counter] = Math.max(0, ...list.map((c) => Number(c[counter] ?? 0)));
+  }
+  return out;
 }
 
 /** @param {number[]} v @returns {number} */

@@ -46,6 +46,7 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {number} [blocks]
  * @property {number} [blocksDropped]
  * @property {number} [pid]
+ * @property {number} [count] a phase-end timer summary: timers still armed
  */
 
 /**
@@ -58,6 +59,8 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {string} outFile JSONL the probe appends its events to
  * @property {{ id: string, root: string }[]} roots
  * @property {string[]} piRoots
+ * @property {string[]} [c4Roots] dirs whose writes are compared for identical
+ *   rewrites (agent dir and cwd); absent means C4 is off
  * @property {number} [idleMs] idle tail after the first RPC reply (default 2000)
  * @property {number} [readyTimeoutMs] error when pi never answers (default 90000)
  * @property {number} [bigFsKb] sync fs size threshold in KiB (default 256)
@@ -118,6 +121,8 @@ export async function measureFreeze(spec) {
     PMB_FREEZE_PI_ROOTS: JSON.stringify(spec.piRoots),
     PMB_FREEZE_BIG_FS_KB: String(spec.bigFsKb ?? 256),
     PMB_FREEZE_SAMPLE_MS: String(spec.sampleMs ?? 10),
+    PMB_FREEZE_C4_ROOTS: JSON.stringify(spec.c4Roots ?? []),
+    PMB_FREEZE_C4_MAX_KB: "4096",
   };
   fs.rmSync(spec.outFile, { force: true });
   const pressureBefore = hostSnapshot();
