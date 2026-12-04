@@ -132,14 +132,18 @@ export function assessRun(candidate, vanilla, run, t, o = {}) {
     label: "vanilla qualified blocks (spread)",
     value: has(vBlocks) ? Number(vBlocks) : null,
     limit: t.vanillaQualifiedBlocks,
-    ok: has(spread)
-      ? Number(spread) <= t.vanillaQualifiedBlocks
-      : has(vBlocks)
-        ? Number(vBlocks) <= t.vanillaQualifiedBlocks
-        : null,
-    detail: has(vBlocks)
-      ? `vanilla pi counted ${vBlocks} qualified block(s) in startup with no extension loaded; spread ${has(spread) ? Number(spread) : "n/a"} over the job's runs (limit ${t.vanillaQualifiedBlocks})`
-      : "no vanilla block count for this run",
+    // A spread needs at least two runs to exist. With one run there is nothing
+    // to compare against, and falling back to an absolute maximum would be the
+    // rule the measurements refuted: pi's own startup blocks once even on an
+    // idle runner, so an absolute zero would call every single-run job invalid
+    // for a property of pi rather than of the host. Unavailable is the honest
+    // answer, and the other signals still judge the run.
+    ok: has(spread) ? Number(spread) <= t.vanillaQualifiedBlocks : null,
+    detail: !has(vBlocks)
+      ? "no vanilla block count for this run"
+      : !has(spread)
+        ? `vanilla pi counted ${vBlocks} qualified block(s) in startup with no extension loaded; a spread needs two runs, so this signal is unavailable here (--runs 2 measures it)`
+        : `vanilla pi counted ${vBlocks} qualified block(s) in startup with no extension loaded; spread ${Number(spread)} over the job's runs (limit ${t.vanillaQualifiedBlocks})`,
   });
 
   // 3. Host pressure, read around the run by the runner. Absent on a platform

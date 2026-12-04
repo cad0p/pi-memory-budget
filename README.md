@@ -187,7 +187,7 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] 
 - A **waiver** keyed `<extension>.<scenario>.<counter>` needs a non-empty reason and is printed as `WAIVED (would FAIL): <reason>` with the measured count. A waiver that no longer fires is reported as unused, never kept silently.
 - `pi-core`, `node` and `unknown` are printed for context and **never** charged to an extension.
 - **`--record`** writes the measured counts into `freeze.expect` (a read-modify-write of the file you passed, every other key untouched) so onboarding is one command and a reviewable diff. It refuses to record when the startup phase was never closed, and it will not record a never-acceptable class: declaring `syncSpawn: 1` would switch the hard-zero default off with nobody deciding it, so those are printed for a human to declare or waive deliberately. A block count the run could not confirm is reported the same way, with the signal that stood in the way: the run measured no maximum, so nothing is written. A block a sync call of the extension spans is likewise reported and never written: it is deterministic evidence that the main thread was blocked, not a budget line.
-- **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed) and no verdict is invented from an upper bound.
+- **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed, or the host could not confirm a block) and no verdict is invented from an upper bound. `--record` exits with the same verdict, never with the number of counts it skipped: a never-acceptable count the run measured is a 1, a block the host could not confirm is a 3, and both are printed with their reason.
 
 ### Valid runs and the block gate
 
@@ -227,6 +227,8 @@ They were read off two measured data sets: the limits the data supports, not the
 |---|---:|---:|---:|---:|---:|---:|---|
 | ubuntu-latest CI (4 vCPU), clean and busy fixtures, two collections | 48 | 0.09-0.55 | 0.0-4.8 / 0.0 | 1.00-1.23 | 0.0 | 1 in every run (spread 0) | VALID |
 | 10-core box at load 20-70 | 12 | 2.0-6.1 | 40.9-79.9 / 0.0-41.3 | 1.6-6.2 | 0.0 | 0-4 (spread up to 4) | INVALID |
+
+The signal therefore needs at least two runs: a single run measures no spread, so there the signal is recorded as *unavailable* (never as an absolute maximum, and never as quiet) and the other signals judge the run alone. That is why the freeze command defaults to `--runs 2` and warns when a config's `runs` leaves fewer.
 
 That contrast is why the vanilla signal reads a spread rather than an absolute maximum: on the CI runner pi blocks its own main thread past the 75 ms gate during startup in *every* run, on an idle host (133-175 ms across two 24-run collections, owner `any`, no call site: this is pi's own synchronous startup work, not a subprocess), while the box's own count is erratic. `calibrationRatio` is likewise not the "tightest" of the three host signals — 3 sits above the CI maximum of 1.23 and below the box's 6.2, but what pushes the box's runs to INVALID is load and pressure, the signals that actually separate the two hosts.
 

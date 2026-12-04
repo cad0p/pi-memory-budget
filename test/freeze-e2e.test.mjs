@@ -390,19 +390,43 @@ test(
   { skip, timeout: 600000 },
   () => {
     const cfg = freezeConfig("gate-record.json", { scenarios: ["fresh"] });
+    // Two runs, the CLI default: a block no sync call spans is confirmed only
+    // when it repeats, and a single run cannot measure the spread of vanilla's
+    // own blocks that the validity rule reads. With one run the block count is
+    // legitimately unconfirmable, and `--record` says so instead of writing a
+    // number it did not measure.
     const first = runFreeze([
       "--extension",
       fx("ext-async.js"),
       "--config",
       cfg,
+      "--runs",
+      "2",
       "--record",
     ]);
-    assert.equal(first.status, 0, `${first.stderr}\n${first.md}`);
+    // 0 when the host let the run judge its block count, 3 when it did not:
+    // the exit code is the verdict, not the number of skipped counts. Never 1 —
+    // this fixture has no never-acceptable count.
+    assert.ok(
+      [0, 3].includes(first.status ?? -1),
+      `exit ${first.status}\n${first.stderr}\n${first.md}`,
+    );
     const written = JSON.parse(fs.readFileSync(cfg, "utf8"));
-    // 0 is recorded as well, so a stale maximum cannot keep the gate open
-    assert.deepEqual(written.freeze.expect, {
-      "fx-freeze": { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },
+    // 0 is recorded as well, so a stale maximum cannot keep the gate open. The
+    // load-independent counts are always recordable; the block count is a
+    // separate, scenario-level key that only a decided run writes.
+    assert.deepEqual(written.freeze.expect["fx-freeze"], {
+      fresh: { asyncSpawn: 1, bigSyncFs: 0 },
     });
+    // The block count is scenario-level: when the run confirmed one it is the
+    // only other key, and it is never written under an extension's id.
+    for (const owner of Object.keys(written.freeze.expect)) {
+      if (owner === "fx-freeze") continue;
+      assert.equal(owner, "any", JSON.stringify(written.freeze.expect));
+      assert.deepEqual(Object.keys(written.freeze.expect.any.fresh), [
+        "qualifiedBlocks",
+      ]);
+    }
     const second = runFreeze([
       "--extension",
       fx("ext-async.js"),

@@ -767,6 +767,15 @@ test("validity: the rule table — each signal alone can invalidate a run, an un
       ["vanillaBlocks"],
     ],
     [
+      // One run cannot measure a spread, and the signal must not fall back to
+      // the absolute maximum the CI data refuted: it is unavailable, and the
+      // remaining signals judge the run by themselves.
+      "a single run leaves the vanilla spread unavailable, not zero",
+      { runs: [{ blocks: 1 }], vanillaBlocks: [1] },
+      true,
+      [],
+    ],
+    [
       "cpu pressure",
       {
         runs: [
@@ -881,6 +890,8 @@ test("--record reports a block count the host could not confirm instead of writi
     const block = rec.skipped.find((s) => s.id === "any.fresh.qualifiedBlocks");
     assert.ok(block, JSON.stringify(rec.skipped));
     assert.match(block.why, /could not confirm/);
+    // Not fatal: nothing a human must fix, only a host that could not measure.
+    assert.equal(block.fatal, false);
     const written = JSON.parse(fs.readFileSync(file, "utf8"));
     assert.deepEqual(written.freeze.expect, {
       fx: { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },

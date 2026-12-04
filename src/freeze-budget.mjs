@@ -724,12 +724,18 @@ export function evaluateFreeze(result, config) {
  * @param {Record<string, unknown>} raw the parsed config, as read
  * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
  * @param {FreezeConfig} config
- * @returns {{ file: string, recorded: string[], skipped: { id: string, measured: number, why: string }[] }}
+ * @returns {{ file: string, recorded: string[], skipped: { id: string, measured: number, why: string, fatal: boolean }[] }}
  */
 export function recordFreeze(file, raw, result, config) {
   /** @type {string[]} */
   const recorded = [];
-  /** @type {{ id: string, measured: number, why: string }[]} */
+  /**
+   * A skip is either something a human must act on (*fatal*: a measured
+   * never-acceptable count, or a block the extension's own sync call spans) or
+   * something the host could not measure (not fatal: an unconfirmable block, to
+   * rerun on a quiet machine). The two need different exit codes.
+   * @type {{ id: string, measured: number, why: string, fatal: boolean }[]}
+   */
   const skipped = [];
   for (const scenario of config.scenarios) {
     if (!result.scenarios[scenario]) continue;
@@ -770,6 +776,7 @@ export function recordFreeze(file, raw, result, config) {
         skipped.push({
           id,
           measured: value,
+          fatal: true,
           why:
             counter +
             " is a never-acceptable class (default 0): declaring it would switch the hard-zero class off; declare it by hand or waive it",
@@ -809,12 +816,14 @@ export function recordFreeze(file, raw, result, config) {
       skipped.push({
         id: `${ANY_OWNER}.${scenario}.qualifiedBlocks`,
         measured: blocks.confirmed,
+        fatal: true,
         why: "a sync call of the extension at or over the gate spans a block: that is deterministic evidence, not a count to ratchet; fix it or waive it by hand",
       });
     } else if (blocks && !blocks.decides && blocks.unconfirmed > 0) {
       skipped.push({
         id: `${ANY_OWNER}.${scenario}.qualifiedBlocks`,
         measured: blocks.confirmed,
+        fatal: false,
         why: `the host could not confirm a block count (${blocks.reason}); re-run on a quiet host, then record or declare it by hand`,
       });
     } else {
