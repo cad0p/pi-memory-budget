@@ -15,12 +15,14 @@ import { resolveOptions } from "./config.mjs";
 import { writeFixture } from "./fixture.mjs";
 import {
   evaluateFreeze,
+  FREEZE_DEFAULT_REPEAT,
   FREEZE_DEFAULT_THRESHOLDS,
   recordFreeze,
   resolveFreezeConfig,
 } from "./freeze-budget.mjs";
 import { runFreeze } from "./freeze-orchestrate.mjs";
 import { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
+import { FREEZE_VALIDITY_DEFAULTS } from "./freeze-validity.mjs";
 import { runBudget } from "./orchestrate.mjs";
 import { renderJson, renderMarkdown } from "./report.mjs";
 import { installCleanupHooks } from "./runner.mjs";
@@ -97,7 +99,10 @@ export async function main(argv) {
           quiet: a.quiet,
         },
         os.tmpdir(),
-        { runs: 1 },
+        // Two runs by default: a block no sync call spans is confirmed only
+        // when it repeats (freeze.repeat, default 2), so one run could never
+        // fail on one and would answer INCONCLUSIVE for any block at all.
+        { runs: 2 },
       );
       fs.mkdirSync(o.fixturesDir, { recursive: true });
       const log = a.quiet
@@ -111,6 +116,8 @@ export async function main(argv) {
         : null;
       const blockMs =
         gate?.thresholds.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
+      const repeat = gate?.repeat ?? FREEZE_DEFAULT_REPEAT;
+      const validity = gate?.validity ?? FREEZE_VALIDITY_DEFAULTS;
       const bigFsKb =
         a.bigFsKb ??
         gate?.thresholds.bigSyncFsKb ??
@@ -140,6 +147,8 @@ export async function main(argv) {
           bigFsKb,
           sampleMs: a.sampleMs,
           blockMs,
+          repeat,
+          validity,
         },
         { log },
       );

@@ -10,6 +10,7 @@ import fs from "node:fs";
 import { UsageError } from "./args.mjs";
 import { NON_EXTENSION_OWNERS } from "./freeze.mjs";
 import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
+import { FREEZE_VALIDITY_DEFAULTS } from "./freeze-validity.mjs";
 
 /** Counters a freeze budget may name. */
 export const FREEZE_GATE_COUNTERS = Object.freeze([
@@ -18,16 +19,6 @@ export const FREEZE_GATE_COUNTERS = Object.freeze([
   "bigSyncFs",
   "qualifiedBlocks",
 ]);
-
-/**
- * Counters measured and printed but not gating yet. `qualifiedBlocks` is
- * near-deterministic only with the confirm-by-repeat rule (min of 2 runs, step
- * 3 of the approved plan): on a loaded box a clean extension's startup blocks
- * move between runs by more than the count does, so a gate on one run would
- * fail on scheduler noise. The threshold (75 ms) is already the owner-approved
- * one and is applied here; only "does it decide the build" waits.
- */
-export const FREEZE_ADVISORY_COUNTERS = Object.freeze(["qualifiedBlocks"]);
 
 /** The never-acceptable classes: 0 unless the extension declares otherwise. */
 export const FREEZE_DEFAULT_LIMITS = Object.freeze({
@@ -41,6 +32,15 @@ export const FREEZE_DEFAULT_THRESHOLDS = Object.freeze({
   bigSyncFsKb: 256,
 });
 
+/**
+ * How many valid runs must confirm an unspanned block before it can fail a
+ * build. A block a counted sync call spans needs no confirmation: the call is
+ * deterministic evidence. A block with only cpu time behind it can be a
+ * one-off hiccup on an otherwise quiet host, which is exactly what this rule
+ * exists to absorb.
+ */
+export const FREEZE_DEFAULT_REPEAT = 2;
+
 /** Owner of a scenario-level counter (blocks have no reliable single owner). */
 export const ANY_OWNER = "any";
 
@@ -50,6 +50,8 @@ const KNOWN_SECTIONS = new Set([
   "expect",
   "thresholds",
   "waivers",
+  "repeat",
+  "validity",
 ]);
 
 /** @typedef {import("./freeze.mjs").Counts & { qualifiedBlocks: number }} GateCounts */
@@ -59,6 +61,9 @@ const KNOWN_SECTIONS = new Set([
  * @property {Record<string, number>} defaults
  * @property {Record<string, Record<string, Record<string, number>>>} expect extension -> scenario -> counter -> maximum
  * @property {{ blockMs: number, bigSyncFsKb: number }} thresholds
+ * @property {number} repeat how many valid runs must confirm an unspanned block
+ * @property {import("./freeze-validity.mjs").ValidityThresholds} validity the
+ *   thresholds the run's own validity signals are judged against
  * @property {Record<string, string>} waivers "<ext>.<scenario>.<counter>" -> reason
  */
 /**
@@ -70,7 +75,7 @@ const KNOWN_SECTIONS = new Set([
  * @property {number} measured
  * @property {number | undefined} expected
  * @property {"default" | "expect" | "none"} limitSource
- * @property {"PASS" | "FAIL" | "WAIVED" | "INCONCLUSIVE" | "ADVISORY"} status
+ * @property {"PASS" | "FAIL" | "WAIVED" | "INCONCLUSIVE"} status
  * @property {string} [reason] waiver reason
  * @property {string} [note]
  * @property {boolean} [unusedWaiver]
@@ -230,6 +235,38 @@ export function resolveFreezeConfig(raw, opts) {
       thresholds[/** @type {"blockMs" | "bigSyncFsKb"} */ (k)] = v;
     }
   }
+  // Confirm-by-repeat: a whole number of runs, at least 1 (1 = no confirmation,
+  // which the report then says out loud).
+  let repeat = FREEZE_DEFAULT_REPEAT;
+  if (cfg.repeat !== undefined) {
+    if (
+      typeof cfg.repeat !== "number" ||
+      !Number.isInteger(cfg.repeat) ||
+      cfg.repeat < 1
+    )
+      throw new UsageError("freeze.repeat must be an integer >= 1");
+    repeat = cfg.repeat;
+  }
+  // Validity thresholds: numbers, overridable where a host is known to be
+  // noisier or quieter than the defaults were derived on. A missing seam stays
+  // unavailable, never quiet, whatever the number.
+  /** @type {import("./freeze-validity.mjs").ValidityThresholds} */
+  const validity = { ...FREEZE_VALIDITY_DEFAULTS };
+  if (cfg.validity !== undefined) {
+    if (!isObject(cfg.validity))
+      throw new UsageError("freeze.validity must be an object");
+    for (const [k, v] of Object.entries(cfg.validity)) {
+      if (!Object.hasOwn(FREEZE_VALIDITY_DEFAULTS, k))
+        throw new UsageError(
+          `freeze.validity: unknown key "${k}" (known: ${Object.keys(FREEZE_VALIDITY_DEFAULTS).join(", ")})`,
+        );
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+        throw new UsageError(
+          `freeze.validity.${k} must be a non-negative number`,
+        );
+      /** @type {Record<string, number>} */ (validity)[k] = v;
+    }
+  }
   /** @type {Record<string, string>} */
   const waivers = {};
   if (cfg.waivers !== undefined) {
@@ -265,7 +302,7 @@ export function resolveFreezeConfig(raw, opts) {
       waivers[key] = String(reason).trim();
     }
   }
-  return { scenarios, defaults, expect, thresholds, waivers };
+  return { scenarios, defaults, expect, thresholds, repeat, validity, waivers };
 }
 
 /**
@@ -278,9 +315,10 @@ export function resolveFreezeConfig(raw, opts) {
  * @param {{ blockMs: number }} [thresholds] the gate the block counts must have
  *   been banded at; a mismatch is refused rather than silently judged at the
  *   probe's default
- * @returns {{ byOwner: Record<string, GateCounts>, any: GateCounts }}
+ * @param {number} [repeat] how many valid runs confirm an unspanned block
+ * @returns {{ byOwner: Record<string, GateCounts>, any: GateCounts, blocks: ReturnType<typeof confirmedBlocks> | null }}
  */
-export function measureStartup(result, scenario, thresholds) {
+export function measureStartup(result, scenario, thresholds, repeat = 2) {
   const s = result.scenarios[scenario];
   const summaryGate = s?.candidate.blocks?.gateMs;
   if (
@@ -301,16 +339,91 @@ export function measureStartup(result, scenario, thresholds) {
       qualifiedBlocks: 0,
     };
   }
-  const blocks = s
-    ? Math.max(
-        0,
-        (s.candidate.blocks.byPhase?.startup?.qualified ?? 0) -
-          (s.vanilla.blocks.byPhase?.startup?.qualified ?? 0),
-      )
-    : 0;
+  const blocks = s ? confirmedBlocks(result, scenario, repeat) : null;
   return {
     byOwner,
-    any: { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0, qualifiedBlocks: blocks },
+    any: {
+      syncSpawn: 0,
+      asyncSpawn: 0,
+      bigSyncFs: 0,
+      qualifiedBlocks: blocks ? blocks.confirmed : 0,
+    },
+    blocks,
+  };
+}
+
+/**
+ * The block count a build may be failed on.
+ *
+ * Two classes, two rules:
+ * - a block a counted sync call spans is deterministic evidence — the call is
+ *   itself gated — so the worst run decides it, on any host;
+ * - a block with only cpu time behind it is confirmed only when at least
+ *   `repeat` valid runs each saw that many: a descheduled process makes gaps no
+ *   extension caused, and a single scheduler hiccup on a quiet host must not
+ *   fail anyone.
+ * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
+ * @param {string} scenario
+ * @param {number} repeat
+ * @returns {{ spanning: number, unspanned: number, confirmed: number, unconfirmed: number, validRuns: number, runs: number, decides: boolean, reason: string, unavailable: string[] }}
+ */
+export function confirmedBlocks(result, scenario, repeat) {
+  const s = result.scenarios[scenario];
+  const candRuns = s?.runs?.candidate ?? [];
+  const vanRuns = s?.runs?.vanilla ?? [];
+  const n = Math.min(candRuns.length, vanRuns.length);
+  const validity = result.validity?.[scenario];
+  if (!n || !validity) {
+    return {
+      spanning: 0,
+      unspanned: 0,
+      confirmed: 0,
+      unconfirmed: 0,
+      validRuns: 0,
+      runs: n,
+      decides: false,
+      reason:
+        "the run recorded no validity signals, so no block count can be confirmed",
+      unavailable: [],
+    };
+  }
+  // A block a counted sync call spans is deterministic evidence: the call's
+  // own duration is the gap, on any host. It is read from every run.
+  let spanning = 0;
+  /** @type {number[]} */
+  const unspan = [];
+  let seenUnspanned = 0;
+  for (const rv of validity.runs) {
+    const i = rv.run - 1;
+    const c = candRuns[i]?.blocks?.byPhase?.startup;
+    const v = vanRuns[i]?.blocks?.byPhase?.startup;
+    spanning = Math.max(
+      spanning,
+      Math.max(0, (c?.qualifiedSpanning ?? 0) - (v?.qualifiedSpanning ?? 0)),
+    );
+    const unspanned = Math.max(
+      0,
+      (c?.qualifiedUnspanned ?? 0) - (v?.qualifiedUnspanned ?? 0),
+    );
+    seenUnspanned = Math.max(seenUnspanned, unspanned);
+    if (rv.valid) unspan.push(unspanned);
+  }
+  const need = Math.max(1, repeat);
+  // The need-th largest delta: a count must be seen in `need` valid runs.
+  const sorted = [...unspan].sort((a, b) => b - a);
+  // Fewer valid runs than the rule needs confirms nothing, however loud the
+  // one run was: that is the hiccup this rule exists to absorb.
+  const unspanned = sorted.length >= need ? sorted[need - 1] : 0;
+  return {
+    spanning,
+    unspanned,
+    confirmed: spanning + unspanned,
+    unconfirmed: seenUnspanned,
+    validRuns: validity.validRuns,
+    runs: n,
+    decides: validity.decides,
+    reason: validity.reason,
+    unavailable: validity.unavailable,
   };
 }
 
@@ -345,6 +458,27 @@ function judge(measured, expected, source) {
   return { status: "PASS" };
 }
 
+/**
+ * Why a block count could not decide, in the words a reviewer needs: which
+ * signal invalidated the run, how many runs were valid, and what was seen.
+ * @param {NonNullable<ReturnType<typeof confirmedBlocks>>} b
+ * @param {number} repeat
+ * @returns {string}
+ */
+function blockNote(b, repeat) {
+  const seen =
+    b.unconfirmed > 0
+      ? `; the worst valid run saw ${b.unconfirmed} unspanned block(s)`
+      : "";
+  const need =
+    b.validRuns < Math.max(1, repeat)
+      ? ` (need ${Math.max(1, repeat)} valid runs to confirm a block no sync call spans)`
+      : "";
+  const unavailable = b.unavailable.length
+    ? ` (unavailable signals: ${b.unavailable.join(", ")})`
+    : "";
+  return `${b.reason}${need}: the host was not quiet enough for a block count to decide this build${seen}${unavailable}`;
+}
 /**
  * The gate. Reads the startup phase only: background work that lands in idle
  * is not a freeze, so it is reported and never gates. `pi-core`, `node` and
@@ -387,7 +521,12 @@ export function evaluateFreeze(result, config) {
       });
       continue;
     }
-    const measured = measureStartup(result, scenario, config.thresholds);
+    const measured = measureStartup(
+      result,
+      scenario,
+      config.thresholds,
+      config.repeat,
+    );
     const closed =
       result.scenarios[scenario].candidate.phaseSource === "probe" &&
       result.scenarios[scenario].vanilla.phaseSource === "probe";
@@ -443,16 +582,30 @@ export function evaluateFreeze(result, config) {
           });
           continue;
         }
-        const advisory = FREEZE_ADVISORY_COUNTERS.includes(counter);
-        const judged = advisory
+        // A block count is the one gate that depends on the host: it decides
+        // only on a run whose own signals say the host was quiet, and it needs
+        // `repeat` valid runs to confirm a block no sync call spans. When it
+        // cannot decide, the answer is INCONCLUSIVE (exit 3) with the signal
+        // that stood in the way — never a PASS from noise and never a FAIL
+        // invented from a loaded machine.
+        const blockRow = counter === "qualifiedBlocks" ? measured.blocks : null;
+        // Nothing seen is nothing to confirm: a clean run passes whether or
+        // not the host was quiet enough to have decided the other way.
+        // A block a counted sync call spans needs no quiet host: the call's own
+        // duration is the gap. Only an unspanned (cpu-only) block waits for
+        // `repeat` valid runs.
+        const undecidable =
+          blockRow !== null &&
+          !blockRow.decides &&
+          blockRow.spanning === 0 &&
+          blockRow.unconfirmed > 0;
+        const judged = undecidable
           ? {
-              status: /** @type {"ADVISORY"} */ ("ADVISORY"),
-              note:
-                "advisory in this step: measured " +
-                value +
-                ", declared at most " +
-                String(expected ?? 0) +
-                "; the gate lands with the confirm-by-repeat rule, because one run's qualified count moves with scheduler noise",
+              status: /** @type {"INCONCLUSIVE"} */ ("INCONCLUSIVE"),
+              note: blockNote(
+                /** @type {NonNullable<typeof blockRow>} */ (blockRow),
+                config.repeat,
+              ),
             }
           : judge(value, expected, source);
         const check = /** @type {GateCheck} */ ({
@@ -493,6 +646,9 @@ export function evaluateFreeze(result, config) {
     // reported on its own line instead.
   }
   const failed = checks.some((c) => c.status === "FAIL");
+  // A row that could not decide (an unclosed phase, a host too loaded for the
+  // block count) makes the whole run INCONCLUSIVE: exit 3, never 0.
+  if (checks.some((c) => c.status === "INCONCLUSIVE")) anyInconclusive = true;
   const verdict = failed ? "FAIL" : anyInconclusive ? "INCONCLUSIVE" : "PASS";
   return { checks, verdict, ok: !failed && !anyInconclusive, unusedWaivers };
 }
@@ -527,10 +683,6 @@ export function recordFreeze(file, raw, result, config) {
     const measured = measureStartup(result, scenario, config.thresholds);
     /** @param {string} owner @param {string} counter @param {number} value */
     const want = (owner, counter, value) => {
-      // An advisory counter decides nothing, so recording it would write a
-      // promise the gate does not keep either way: leave it out silently
-      // rather than refuse the run over a number that cannot fail it.
-      if (FREEZE_ADVISORY_COUNTERS.includes(counter)) return;
       // 0 is recorded too: a stale maximum that nobody lowers is a gate that
       // silently keeps allowing the old count after the fix landed.
       const id = `${owner}.${scenario}.${counter}`;

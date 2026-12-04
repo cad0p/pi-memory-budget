@@ -65,6 +65,66 @@ function phaseTable(out, title, rows, candidate, vanilla, phase) {
   );
 }
 
+/** @param {number | null | undefined} n @param {number} [d] @param {string} [unit] */
+function num(n, d = 2, unit = "") {
+  return typeof n === "number" && Number.isFinite(n)
+    ? `${n.toFixed(d)}${unit}`
+    : "n/a";
+}
+
+/**
+ * The validity section: whether the host let this run measure a block at all,
+ * signal by signal, and what the thresholds were. Printed for every run, not
+ * only for a failing one: "we did not decide" is the verdict a reader must be
+ * able to check.
+ * @param {string[]} out
+ * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
+ */
+function validitySection(out, result) {
+  const validity = result.validity;
+  if (!validity || !Object.keys(validity).length) return;
+  const th = /** @type {Record<string, number> | undefined} */ (
+    result.meta.validityThresholds
+  );
+  out.push("### Validity", "");
+  out.push(
+    "A block count decides only on a run the host let measure. Three independent signals, all recorded: the probe times a fixed amount of cpu work (wall time beyond its own cpu time is the host keeping the main thread off a core), vanilla pi counts its own qualified blocks in the same job (it loads no extension, so a block there is the host, not the code), and the runner reads the machine pressure around the run (`/proc/pressure/cpu`, load per core, hypervisor steal). Only valid runs can confirm a block; when too few are valid the block row is INCONCLUSIVE and the other counters still gate, because a subprocess count does not care how loaded the box was.",
+    "",
+  );
+  if (th) {
+    out.push(
+      `Thresholds: calibration wall/cpu <= ${num(th.calibrationRatio, 2)}, vanilla qualified blocks <= ${num(th.vanillaQualifiedBlocks, 0)}, cpu pressure some <= ${num(th.cpuPressureSome10, 0, " %")} and full <= ${num(th.cpuPressureFull10, 0, " %")}, load per core <= ${num(th.loadPerCore, 2)}, steal <= ${num(th.stealShare * 100, 0, " %")}.`,
+      "",
+    );
+  }
+  out.push(
+    "| Scenario | Run | Calibration wall/cpu | Vanilla blocks | cpu some/full % | load per core | steal % | Verdict |",
+    "|---|---:|---:|---:|---:|---:|---:|---|",
+  );
+  for (const [scenario, v] of Object.entries(validity)) {
+    for (const r of v.runs) {
+      /** @param {string} id */
+      const sig = (id) => r.signals.find((s) => s.id === id);
+      const cal = sig("calibration");
+      const vb = sig("vanillaBlocks");
+      const cp = sig("cpuPressure");
+      const ld = sig("load");
+      const st = sig("steal");
+      const run = result.scenarios[scenario]?.runs?.candidate?.[r.run - 1];
+      const full = run?.pressure?.cpuFull10 ?? null;
+      out.push(
+        `| ${scenario} | ${r.run} | ${num(cal?.value)} | ${num(vb?.value, 0)} | ${num(cp?.value, 1)} / ${num(full, 1)} | ${num(ld?.value)} | ${typeof st?.value === "number" ? num(st.value * 100, 1) : "n/a"} | ${r.valid ? "VALID" : `INVALID (${r.failed.join(", ") || "no signal"})`} |`,
+      );
+    }
+    out.push("");
+    out.push(
+      v.decides
+        ? `**${scenario} decides**: ${v.reason}.`
+        : `**${scenario} cannot decide its block count**: ${v.reason}. The block row is INCONCLUSIVE (exit 3); every other counter still gates.`,
+      "",
+    );
+  }
+}
 /**
  * @param {FreezeReportInput} input
  * @returns {string}
@@ -88,7 +148,7 @@ export function renderFreezeMarkdown(input) {
   );
   out.push(
     evaluation
-      ? `The gate reads the startup phase only, candidate minus vanilla, per owner: \`syncSpawn\` is never acceptable unless an extension declares a maximum for it in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and \`qualifiedBlocks\` is measured and banded at ${blockGateMs} ms but is ADVISORY in this step: its gate lands with the confirm-by-repeat rule, because one run's qualified count moves with scheduler noise. A count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate.`
+      ? `The gate reads the startup phase only, candidate minus vanilla, per owner: \`syncSpawn\` is never acceptable unless an extension declares a maximum for it in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and a count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate. \`qualifiedBlocks\` is judged only on runs whose own validity signals say the host was quiet (see *Validity* below), and a block no counted sync call spans must be seen in ${String(meta.repeat ?? 2)} valid runs before it can fail a build: a run that cannot decide returns INCONCLUSIVE, never a PASS from noise and never a FAIL from a loaded machine.`
       : `Report-only: this config has no \`freeze\` section, so nothing is gated and the exit code is 0 once the run measured everything. Add a \`freeze\` section (see the README) to turn these counts into a gate: \`syncSpawn\` = 0 in startup, no qualified block at or over ${blockGateMs} ms, and every other counter declared in \`freeze.expect\`.`,
     "",
   );
@@ -100,17 +160,15 @@ export function renderFreezeMarkdown(input) {
     );
     for (const c of evaluation.checks) {
       const verdict =
-        c.status === "ADVISORY"
-          ? "ADVISORY: " + (c.note ?? "measured, not gating yet")
-          : c.status === "WAIVED"
-            ? `WAIVED (would FAIL): ${c.reason} — ${c.note ?? ""}`
-            : c.status === "FAIL"
-              ? `FAIL: ${c.note ?? "over its maximum"}`
-              : c.status === "INCONCLUSIVE"
-                ? `INCONCLUSIVE: ${c.note ?? "not measurable"}`
-                : c.note
-                  ? `PASS: ${c.note}`
-                  : "PASS";
+        c.status === "WAIVED"
+          ? `WAIVED (would FAIL): ${c.reason} — ${c.note ?? ""}`
+          : c.status === "FAIL"
+            ? `FAIL: ${c.note ?? "over its maximum"}`
+            : c.status === "INCONCLUSIVE"
+              ? `INCONCLUSIVE: ${c.note ?? "not measurable"}`
+              : c.note
+                ? `PASS: ${c.note}`
+                : "PASS";
       out.push(
         `| ${ownerCell(c.owner)} | ${c.scenario} | ${c.counter} | ${c.measured} | ${c.expected === undefined ? "—" : c.expected} | ${verdict} |`,
       );
@@ -122,6 +180,7 @@ export function renderFreezeMarkdown(input) {
         "",
       );
   }
+  validitySection(out, result);
   for (const [scenario, s] of Object.entries(result.scenarios)) {
     if (!s) continue;
     out.push(`### Scenario: ${scenario}`, "");
@@ -265,7 +324,7 @@ export function renderFreezeJson(input) {
     };
   }
   return {
-    schema: "pi-memory-budget/freeze/2",
+    schema: "pi-memory-budget/freeze/3",
     // reportOnly says whether anything decided: a run without a freeze section
     // is a measurement, not a verdict.
     reportOnly: !evaluation,
@@ -276,11 +335,17 @@ export function renderFreezeJson(input) {
           defaults: gate.defaults,
           expect: gate.expect,
           thresholds: gate.thresholds,
+          repeat: gate.repeat,
+          validity: gate.validity,
           waivers: gate.waivers,
           checks: evaluation?.checks ?? [],
           unusedWaivers: evaluation?.unusedWaivers ?? [],
         }
       : null,
+    // validity: whether the host let this run decide a block count, per run and
+    // signal. Recorded even for a report-only run: it is a fact about the
+    // measurement, not about the gate.
+    validity: result.validity ?? {},
     meta: result.meta,
     scenarios,
   };

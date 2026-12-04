@@ -28,8 +28,12 @@ const SAMPLE_VAR = "PMB_FREEZE_SAMPLE_MS";
 
 /** Advisory band floor (ms): the owner-approved perception threshold is 75 ms. */
 const BLOCK_ADVISORY_MS = 20;
-/** The owner-approved gate threshold; recorded, not gated, in this step. */
+/** The owner-approved gate threshold for a qualified block. */
 const BLOCK_GATE_MS = 75;
+/** CPU work of one calibration loop, ms: big enough to time, far under the advisory band. */
+const CALIBRATION_TARGET_MS = 5;
+/** The loop is not allowed to grow past this while calibrating (a 1 GHz box). */
+const CALIBRATION_MAX_ITERATIONS = 1 << 26;
 /** Cap on recorded block events, so a starved box cannot fill the file. */
 const MAX_BLOCKS = 400;
 /** Recent sync calls kept for block-span attribution. */
@@ -92,6 +96,8 @@ function run() {
 
   /** @type {"startup" | "idle"} */
   let phase = "startup";
+  /** Iterations of the calibration loop that cost ~CALIBRATION_TARGET_MS of CPU. */
+  let calibrationIters = 0;
   let writing = false;
   let dropped = 0;
   let blockCount = 0;
@@ -399,12 +405,101 @@ function run() {
         why: "first-rpc-response",
         startupMs: number(now() - t0, 0),
       });
+      // Second calibration, in the phase the run is judged in: the first one
+      // measured the host before pi loaded, this one measures it while pi is
+      // up. Deferred so it cannot delay the reply the phase closed on.
+      setTimeout(calibrate, 0).unref?.();
     }
     return /** @type {any} */ (raw.stdoutWrite).apply(process.stdout, args);
   };
   stdout.write = stdoutWrite;
 
-  // --- event-loop blocks (diagnostic groundwork for the 75 ms gate) --------
+  // --- calibration: is the host quiet enough for a block count to mean
+  // something? --------------------------------------------------------------
+
+  /**
+   * A fixed amount of CPU work. Whatever wall time it takes beyond its own CPU
+   * time is time the host kept the main thread off a core: a gap in this loop
+   * is scheduler noise, not an extension blocking the loop, and the same
+   * descheduling is what inflates (or invents) a measured "block".
+   * @param {number} iterations
+   * @returns {number} a checksum, so the loop cannot be optimized away
+   */
+  function spin(iterations) {
+    let x = 1;
+    for (let i = 0; i < iterations; i++)
+      x = (x * 1103515245 + 12345) & 0x7fffffff;
+    return x;
+  }
+
+  /** @returns {number} main-thread CPU in ms, NaN when unsupported */
+  function threadCpuMs() {
+    const v = threadCpu();
+    return v ? (v.user + v.system) / 1000 : Number.NaN;
+  }
+
+  /**
+   * Grows the loop until one pass costs ~CALIBRATION_TARGET_MS of CPU, once per
+   * process. Calibrating by CPU time (not wall) is the point: the loop size must
+   * not follow how busy the machine is, or the ratio it produces would be a
+   * measure of the loop, not of the host.
+   */
+  function calibrateSize() {
+    if (calibrationIters > 0 || !cpuSupported) return;
+    let iters = 1 << 12;
+    for (;;) {
+      const c0 = threadCpuMs();
+      spin(iters);
+      const spent = threadCpuMs() - c0;
+      if (
+        spent >= CALIBRATION_TARGET_MS ||
+        iters >= CALIBRATION_MAX_ITERATIONS
+      ) {
+        // A slow box needs fewer iterations for the same CPU, a fast one more;
+        // scale, then clamp so a wild first pass cannot produce a 500 ms loop.
+        const scale = spent > 0 ? CALIBRATION_TARGET_MS / spent : 1;
+        calibrationIters = Math.max(
+          1 << 12,
+          Math.min(CALIBRATION_MAX_ITERATIONS, Math.round(iters * scale)),
+        );
+        return;
+      }
+      iters *= 2;
+    }
+  }
+
+  /** One timed pass of the calibrated loop, recorded with its CPU time. */
+  function calibrate() {
+    if (!cpuSupported) return;
+    calibrateSize();
+    if (calibrationIters === 0) return;
+    const w0 = now();
+    const c0 = threadCpuMs();
+    const checksum = spin(calibrationIters);
+    const wallMs = now() - w0;
+    const cpu = threadCpuMs() - c0;
+    emit({
+      kind: "calibration",
+      where: phase === "idle" ? "idle" : "startup",
+      iterations: calibrationIters,
+      wallMs: number(wallMs, 3),
+      cpuMs: Number.isFinite(cpu) ? number(cpu, 3) : null,
+      // Below 1 the loop is faster than its own CPU time (timer granularity),
+      // which means "no descheduling"; the ratio is never reported under 1.
+      ratio:
+        Number.isFinite(cpu) && cpu > 0
+          ? number(Math.max(1, wallMs / cpu), 3)
+          : null,
+      checksum: checksum % 1000,
+    });
+    // The probe's own loop (sizing it plus the timed pass) is not a block of
+    // pi's: restart the sampler's window after it, so its cpu time is charged
+    // to nobody. At most one 10 ms interval of startup goes unmeasured.
+    last = now();
+    cpuLast = cpuSupported ? threadCpu() : null;
+  }
+
+  // --- event-loop blocks (the 75 ms gate reads these) ----------------------
 
   /** @type {{ user: number, system: number } | null} */
   let cpuLast = cpuSupported ? threadCpu() : null;
@@ -495,6 +590,8 @@ function run() {
   });
 
   emit({ kind: "ready", pid: process.pid, sampleMs, bigFsKb });
+  // First calibration: the host as the run found it, before pi's own code.
+  calibrate();
 }
 
 // --- helpers ---------------------------------------------------------------

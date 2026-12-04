@@ -2,6 +2,20 @@
 
 What must be true before a change to this repo merges, and how to prove it.
 
+## Freeze gate
+
+`pi-memory-budget freeze` gates the startup phase on counts, and is green when:
+
+- `syncSpawn` is 0 for every extension that does not declare a maximum (a fixture calling `execSync` in `session_start` must FAIL with exit 1 and name the extension and its call site);
+- every other counted class is declared in `freeze.expect`, and a count below its maximum prints `can be tightened to N` rather than passing silently;
+- `qualifiedBlocks` is either a confirmed count at or under its maximum, or (when the host was too loaded to judge, or the block was seen in fewer runs than `freeze.repeat`) an INCONCLUSIVE row with exit 3 and the invalidating signal in the note. Never a FAIL on a loaded host, never a PASS for a block that could not be confirmed;
+- a block a counted sync call spans fails on any host: `execFileSync("sleep", ["0.4"])` in `session_start` must FAIL, with the call in the evidence table, whatever the load;
+- every counter is non-vacuous: `test/fixtures/freeze/` has one fixture per counted class (`ext-sync.ts`, `ext-async.js`, `ext-bigfs.js`, `ext-busy.js`, `ext-sync-block.js`, `ext-smallfs.js`, `ext-clean.js`), and the e2e suite asserts a count of 0 where nothing offends and a FAIL where one does;
+- the validity signals are printed for every run (calibration, vanilla's own blocks, cpu pressure, load per core, steal) with their thresholds, so "we did not decide" can be checked instead of trusted;
+- a platform without `/proc` (macOS) leaves the pressure signals unavailable, which is never read as quiet: the calibration and vanilla's own blocks still decide, and the thresholds are the same.
+
+The thresholds in `freeze.validity` are derived from two data sets, both reproducible with `.github/workflows/freeze-validity.yml` and `tools/validity-table.mjs`: ubuntu-latest CI (quiet, all runs VALID) and a 10-core box at load 20-70 (all runs INVALID). A change to a threshold must paste the new table into the PR.
+
 ## CI gates
 
 CI (`.github/workflows/ci.yml`) runs the `test` job on `ubuntu-latest` and `macos-latest`; the contexts are `test (ubuntu-latest)` and `test (macos-latest)`. The job runs, in order:

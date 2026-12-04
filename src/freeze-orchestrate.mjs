@@ -13,6 +13,10 @@ import {
 } from "./freeze.mjs";
 import { extensionRoots, piRoots } from "./freeze-roots.mjs";
 import { measureFreeze } from "./freeze-runner.mjs";
+import {
+  assessScenario,
+  FREEZE_VALIDITY_DEFAULTS,
+} from "./freeze-validity.mjs";
 import { piVersion, resolvePi } from "./pi.mjs";
 import { measurePlatform } from "./platform.mjs";
 import { runSetup } from "./setup.mjs";
@@ -39,6 +43,10 @@ import { runSetup } from "./setup.mjs";
  * @property {number} sampleMs
  * @property {number} [blockMs] the gate the per-phase block counts are banded at
  *   (`freeze.thresholds.blockMs`, default 75)
+ * @property {number} [repeat] how many valid runs must confirm an unspanned
+ *   block before it can fail a build (`freeze.repeat`, default 2)
+ * @property {import("./freeze-validity.mjs").ValidityThresholds} [validity] the
+ *   thresholds the run's own validity signals are judged against
  */
 
 /**
@@ -53,6 +61,9 @@ import { runSetup } from "./setup.mjs";
  * @property {Record<string, { startup: ReturnType<typeof freezeDelta>, idle: ReturnType<typeof freezeDelta> }>} deltas
  *   per phase. The startup delta is what a count gate reads; the idle one is
  *   reported, because background work that lands there is not a freeze.
+ * @property {Record<string, ReturnType<typeof assessScenario>>} validity per
+ *   scenario: every run pair's validity signals and whether the scenario can
+ *   decide its block count at all
  * @property {Record<string, unknown>} meta
  */
 
@@ -98,6 +109,8 @@ export async function runFreeze(o, hooks = {}) {
   const workDir = fs.mkdtempSync(path.join(o.fixturesDir, "freeze-"));
   /** @type {FreezeResult["scenarios"]} */
   const scenarios = {};
+  /** @type {FreezeResult["validity"]} */
+  const validity = {};
   try {
     for (const scenario of o.scenarios) {
       /** @type {Record<"candidate" | "vanilla", import("./freeze.mjs").FreezeSummary[]>} */
@@ -148,6 +161,7 @@ export async function runFreeze(o, hooks = {}) {
           });
           const s = summarizeFreeze(r.events, {
             blockMs: o.blockMs,
+            pressure: r.pressure,
             run: {
               exitT: r.exitT,
               code: r.exitCode,
@@ -180,6 +194,12 @@ export async function runFreeze(o, hooks = {}) {
         vanilla: medianSummary(collected.vanilla),
         runs: collected,
       };
+      validity[scenario] = assessScenario(
+        collected.candidate,
+        collected.vanilla,
+        o.validity ?? FREEZE_VALIDITY_DEFAULTS,
+        Math.max(1, o.repeat ?? 2),
+      );
     }
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
@@ -205,6 +225,8 @@ export async function runFreeze(o, hooks = {}) {
     bigFsKb: o.bigFsKb,
     sampleMs: o.sampleMs,
     blockGateMs: o.blockMs ?? BLOCK_GATE_MS,
+    repeat: Math.max(1, o.repeat ?? 2),
+    validityThresholds: o.validity ?? FREEZE_VALIDITY_DEFAULTS,
     blockAdvisoryMs: BLOCK_ADVISORY_MS,
     sessionMb: o.sessionMb,
     seed: o.seed,
@@ -215,5 +237,5 @@ export async function runFreeze(o, hooks = {}) {
     cwd: o.cwd,
     generatedAt: new Date().toISOString(),
   };
-  return { scenarios, deltas, meta };
+  return { scenarios, deltas, validity, meta };
 }

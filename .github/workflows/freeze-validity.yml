@@ -1,0 +1,70 @@
+name: Freeze validity probe
+
+# The block gate decides only on a run whose own validity signals say the host
+# was quiet (see "Valid runs and the block gate" in the README). The thresholds
+# were derived from tables like the one this job prints, so the table must be
+# reproducible: run it by hand, paste the result into the PR or the README, and
+# compare it with the numbers that are written down.
+#
+# Not a gate and not scheduled: it is a measuring instrument, and a red run here
+# says nothing about the code.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: iterations of the freeze command (each one starts pi twice)
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+
+jobs:
+  table:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run the freeze check repeatedly and print the validity table
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          set -euo pipefail
+          mkdir -p .validity
+          cfg=$(mktemp) && printf '{"freeze":{"scenarios":["fresh"]}}' > "$cfg"
+          for i in $(seq 1 "$RUNS"); do
+            node src/cli.mjs freeze \
+              --cwd . --fixtures-dir .validity/fixtures \
+              --extension test/fixtures/freeze/ext-clean.js \
+              --config "$cfg" --scenarios fresh --runs 2 \
+              --json ".validity/clean-$i.json" --quiet > /dev/null
+          done
+          for i in $(seq 1 "$RUNS"); do
+            node src/cli.mjs freeze \
+              --cwd . --fixtures-dir .validity/fixtures \
+              --extension test/fixtures/freeze/ext-busy.js \
+              --config "$cfg" --scenarios fresh --runs 2 \
+              --json ".validity/busy-$i.json" --quiet > /dev/null || true
+          done
+          {
+            echo "Load average per core, the runner: $(cut -d' ' -f1 /proc/loadavg) / $(nproc)"
+            node tools/validity-table.mjs .validity/*.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The block gate's verdicts for those runs
+        run: |
+          set -euo pipefail
+          for f in .validity/*.json; do
+            node -e '
+              const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+              const row = (j.gate?.checks ?? []).find((c) => c.counter === "qualifiedBlocks");
+              console.log(`${process.argv[1]}: ${j.verdict} — qualifiedBlocks ${row?.measured ?? "n/a"} ${row?.status ?? ""}`);
+            ' "$f"
+          done | tee -a "$GITHUB_STEP_SUMMARY"

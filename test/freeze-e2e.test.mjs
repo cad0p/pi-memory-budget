@@ -82,7 +82,7 @@ test(
     const r = runFreeze(["--extension", fx("ext-sync.ts")]);
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
     assert.match(r.md, /^## Freeze check: REPORT-ONLY/);
-    assert.equal(r.json.schema, "pi-memory-budget/freeze/2");
+    assert.equal(r.json.schema, "pi-memory-budget/freeze/3");
     assert.equal(r.json.reportOnly, true);
     const counts = ownerCounts(r.json, "fx-freeze");
     assert.equal(
@@ -293,6 +293,33 @@ function freezeConfig(name, freeze) {
   return file;
 }
 
+/**
+ * A run that should not fail: no FAIL row, and a verdict of PASS on a host the
+ * run could judge, INCONCLUSIVE (exit 3) when it could not. A loaded box must
+ * never turn a clean extension into a red build, and must never print PASS for
+ * a block it could not confirm either: the two are different answers.
+ * @param {any} r
+ */
+function expectCleanGate(r) {
+  assert.equal(
+    r.json.gate.checks.some((/** @type {any} */ c) => c.status === "FAIL"),
+    false,
+    `${r.stderr}\n${r.md}`,
+  );
+  assert.ok(["PASS", "INCONCLUSIVE"].includes(r.json.verdict), r.md);
+  assert.equal(r.status, r.json.verdict === "PASS" ? 0 : 3, r.md);
+  const block = r.json.gate.checks.find(
+    (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
+  );
+  if (r.json.verdict === "INCONCLUSIVE") {
+    assert.equal(block?.status, "INCONCLUSIVE", r.md);
+    assert.match(String(block?.note), /quiet enough/);
+  } else {
+    assert.equal(block?.status, "PASS", r.md);
+  }
+  return block;
+}
+
 test(
   "an undeclared syncSpawn fails the gate with exit 1",
   { skip, timeout: 600000 },
@@ -303,7 +330,7 @@ test(
     assert.match(r.md, /^## Freeze check: FAIL/);
     assert.equal(r.json.verdict, "FAIL");
     assert.equal(r.json.reportOnly, false);
-    assert.equal(r.json.schema, "pi-memory-budget/freeze/2");
+    assert.equal(r.json.schema, "pi-memory-budget/freeze/3");
     const row = r.json.gate.checks.find(
       (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
     );
@@ -324,8 +351,7 @@ test(
       expect: { "fx-freeze": { fresh: { syncSpawn: 1 } } },
     });
     const r = runFreeze(["--extension", fx("ext-sync.ts"), "--config", cfg]);
-    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
-    assert.match(r.md, /^## Freeze check: PASS/);
+    expectCleanGate(r);
     const row = r.json.gate.checks.find(
       (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
     );
@@ -346,12 +372,11 @@ test(
       },
     });
     const r = runFreeze(["--extension", fx("ext-sync.ts"), "--config", cfg]);
-    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
     assert.match(
       r.md,
       /WAIVED \(would FAIL\): test: the fixture exists to violate this counter/,
     );
-    assert.match(r.md, /^## Freeze check: PASS/);
+    expectCleanGate(r);
     const row = r.json.gate.checks.find(
       (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
     );
@@ -384,8 +409,7 @@ test(
       "--config",
       cfg,
     ]);
-    assert.equal(second.status, 0, `${second.stderr}\n${second.md}`);
-    assert.match(second.md, /^## Freeze check: PASS/);
+    expectCleanGate(second);
     assert.equal(
       second.json.gate.checks.find(
         (/** @type {any} */ c) => c.counter === "asyncSpawn",
@@ -412,12 +436,7 @@ test(
       "--session-mb",
       "20",
     ]);
-    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
-    assert.match(r.md, /^## Freeze check: PASS/);
-    assert.deepEqual(
-      r.json.gate.checks.filter((/** @type {any} */ c) => c.status === "FAIL"),
-      [],
-    );
+    expectCleanGate(r);
     assert.equal(
       r.json.gate.checks.some(
         (/** @type {any} */ c) =>
@@ -430,22 +449,133 @@ test(
 );
 
 test(
-  "a main-thread block at or over the gate is reported as advisory, not gated",
-  { skip, timeout: 600000 },
+  "a main-thread block over the gate decides the build when the host let it, and is INCONCLUSIVE when it did not",
+  { skip, timeout: 900000 },
   () => {
+    // Two runs: a block no sync call spans must be seen in both before it can
+    // fail a build (freeze.repeat, default 2). Outcomes, all correct:
+    // - quiet host, both runs valid, block confirmed: FAIL, exit 1;
+    // - loaded host (this box): no valid run or one sighting -> INCONCLUSIVE,
+    //   exit 3, naming the signal;
+    // - so loaded that the loop's cpu is under half its wall gap: the gap is
+    //   not qualified, nothing was seen, PASS. Never a FAIL on that.
     const cfg = freezeConfig("gate-block.json", { scenarios: ["fresh"] });
-    const r = runFreeze(["--extension", fx("ext-busy.js"), "--config", cfg]);
+    const r = runFreeze([
+      "--extension",
+      fx("ext-busy.js"),
+      "--config",
+      cfg,
+      "--runs",
+      "2",
+    ]);
     const row = r.json.gate.checks.find(
       (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
     );
     assert.ok(row, JSON.stringify(r.json.gate.checks));
-    // Advisory in this step: the count is shown with the 75 ms threshold, and
-    // it does not decide the build until the confirm-by-repeat rule lands
-    // (step 3). A gate on one run would fail on scheduler noise: on a loaded
-    // box vanilla's own startup blocks qualify in one run and not the next.
-    assert.equal(row.status, "ADVISORY", `${r.md}`);
-    assert.equal(r.status, 0, `${r.md}`);
-    assert.match(r.md, /ADVISORY: advisory in this step/);
+    // The validity section is in the report and the signals in the JSON: a
+    // reader can check "we did not decide" instead of trusting a number.
+    assert.match(r.md, /### Validity/);
+    const v = r.json.validity.fresh;
+    assert.ok(v, "the run records its validity signals");
+    assert.equal(v.repeat, 2);
+    assert.equal(v.runs.length, 2);
+    for (const run of v.runs) {
+      assert.deepEqual(
+        run.signals.map((/** @type {any} */ s) => s.id),
+        ["calibration", "vanillaBlocks", "cpuPressure", "load", "steal"],
+        JSON.stringify(run),
+      );
+      const cal = run.signals.find(
+        (/** @type {any} */ s) => s.id === "calibration",
+      );
+      assert.ok(
+        typeof cal.value === "number",
+        `the probe timed its own cpu loop: ${JSON.stringify(cal)}`,
+      );
+    }
+    if (row.status === "FAIL") {
+      assert.equal(r.status, 1, r.md);
+      assert.ok(row.measured >= 1, `measured ${row.measured}\n${r.md}`);
+      assert.equal(v.decides, true, "a FAIL needs valid runs behind it");
+    } else if (row.status === "INCONCLUSIVE") {
+      assert.equal(r.status, 3, r.md);
+      assert.match(String(row.note), /quiet enough/);
+    } else {
+      assert.equal(row.status, "PASS", r.md);
+      assert.equal(row.measured, 0, r.md);
+      assert.equal(r.status, 0, r.md);
+      assert.equal(
+        v.runs.some((/** @type {any} */ run) => run.valid),
+        false,
+        "a PASS with a block seen would mean the rule let it through",
+      );
+    }
+  },
+);
+
+test(
+  "a sync call spanning the gap fails the block gate on any host",
+  { skip, timeout: 900000 },
+  () => {
+    // Deterministic shape: execFileSync("sleep", ["0.4"]) blocks the main
+    // thread for 400 ms, and the probe records the gap as spanned by that call.
+    // A spanned block needs no quiet host and no repeat, so this FAILs even on
+    // this loaded box (where the busy-loop fixture can only be INCONCLUSIVE).
+    const cfg = freezeConfig("gate-sync-block.json", {
+      scenarios: ["fresh"],
+      expect: { "fx-freeze": { fresh: { syncSpawn: 1 } } },
+    });
+    const r = runFreeze([
+      "--extension",
+      fx("ext-sync-block.js"),
+      "--config",
+      cfg,
+    ]);
+    assert.equal(r.status, 1, `${r.stderr}\n${r.md}`);
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
+    );
+    assert.equal(row?.measured, 1, r.md);
+    assert.equal(row?.status, "FAIL", r.md);
+    // The evidence is the call, not the sampled gap: on a descheduled host the
+    // gap a tick happens to catch can be a different, longer one.
+    const sync = r.json.scenarios.fresh.candidate.callSites.find(
+      (/** @type {any} */ s) => s.kind === "syncSpawn" && s.maxMs >= 300,
+    );
+    assert.ok(
+      sync,
+      `the 400 ms sync call was not recorded: ${JSON.stringify(r.json.scenarios.fresh.candidate.callSites)}`,
+    );
+    assert.ok(
+      r.json.scenarios.fresh.candidate.blocks.byPhase.startup
+        .qualifiedSpanning >= 1,
+      JSON.stringify(r.json.scenarios.fresh.candidate.blocks),
+    );
+  },
+);
+
+test(
+  "a clean extension is never failed by a loaded host's own blocks",
+  { skip, timeout: 900000 },
+  () => {
+    // On a loaded box pi's own startup blocks, so the candidate-minus-vanilla
+    // delta can be non-zero with nothing in the extension. The rule: nothing
+    // confirmed means nothing to fail; the verdict is PASS or INCONCLUSIVE
+    // (the host could not decide), never FAIL and never exit 1.
+    const cfg = freezeConfig("gate-clean.json", { scenarios: ["fresh"] });
+    const r = runFreeze(["--extension", fx("ext-clean.js"), "--config", cfg]);
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
+    );
+    assert.equal(row?.measured, 0, `nothing is confirmed\n${r.md}`);
+    assert.notEqual(row?.status, "FAIL", r.md);
+    assert.notEqual(r.status, 1, r.md);
+    assert.ok([0, 3].includes(r.status ?? -1), `exit ${r.status}\n${r.md}`);
+    assert.equal(
+      r.json.gate.checks.some((/** @type {any} */ c) => c.status === "FAIL"),
+      false,
+      r.md,
+    );
   },
 );
 

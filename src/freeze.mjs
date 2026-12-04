@@ -62,8 +62,23 @@ const MAX_BLOCK_ITEMS = 50;
  *   idle one is reported only
  * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
- * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ * @property {{ startup: Calibration | null, idle: Calibration | null }} calibration the
+ *   probe's fixed cpu loop, timed once in each phase: the in-process validity
+ *   signal
+ * @property {HostPressure | null} pressure host pressure read around the run
  */
+
+/** One timed pass of the probe's calibration loop.
+ * @typedef {object} Calibration
+ * @property {"startup" | "idle"} where
+ * @property {number} iterations
+ * @property {number} wallMs
+ * @property {number | null} cpuMs
+ * @property {number | null} ratio wall / cpu, never under 1
+ */
+
+/** @typedef {import("./freeze-pressure.mjs").HostPressure} HostPressure */
 
 /** One row of a per-phase candidate-minus-vanilla comparison.
  * @typedef {{ owner: string, phase: string, candidate: Counts, vanilla: Counts, delta: Counts }} FreezeDeltaRow */
@@ -89,9 +104,10 @@ function zero() {
  * needs. When the probe never saw the reply every event stays in startup and
  * `phaseSource` says `none`, so the counts read as the upper bound they are.
  * @param {FreezeEvent[]} events
- * @param {{ run?: RunExit | null, blockMs?: number }} [opts] blockMs: the gate the
+ * @param {{ run?: RunExit | null, blockMs?: number, pressure?: HostPressure | null }} [opts] blockMs: the gate the
  *   per-phase block counts are banded at (default 75, the owner-approved gate;
- *   `freeze.thresholds.blockMs` can move it, and the counts follow it)
+ *   `freeze.thresholds.blockMs` can move it, and the counts follow it).
+ *   pressure: the host readings the runner took around this run.
  * @returns {FreezeSummary}
  */
 export function summarizeFreeze(events, opts = {}) {
@@ -104,6 +120,8 @@ export function summarizeFreeze(events, opts = {}) {
   const idle = zero();
   /** @type {Map<string, CallSite>} */
   const sites = new Map();
+  /** @type {{ startup: number, idle: number }} sync calls at or over the gate */
+  const syncOverGate = { startup: 0, idle: 0 };
   /** @type {BlockItem[]} */
   const blocks = [];
   let dropped = 0;
@@ -112,6 +130,8 @@ export function summarizeFreeze(events, opts = {}) {
   let pid = null;
   let probeReady = false;
   let phaseSource = /** @type {"probe" | "none"} */ ("none");
+  /** @type {{ startup: Calibration | null, idle: Calibration | null }} */
+  const calibration = { startup: null, idle: null };
   /** @param {FreezeEvent} e @returns {"startup" | "idle"} */
   const phaseOf = (e) => (e.phase === "idle" ? "idle" : "startup");
   for (const e of events) {
@@ -130,6 +150,20 @@ export function summarizeFreeze(events, opts = {}) {
     if (e.kind === "summary") {
       if (typeof e.samples === "number") samples = e.samples;
       if (typeof e.blocksDropped === "number") dropped = e.blocksDropped;
+      continue;
+    }
+    if (e.kind === "calibration") {
+      // The first pass in each phase is the one the validity rule reads: a
+      // later one is a re-measurement the probe never makes.
+      const where = e.where === "idle" ? "idle" : "startup";
+      if (calibration[where] === null)
+        calibration[where] = {
+          where,
+          iterations: typeof e.iterations === "number" ? e.iterations : 0,
+          wallMs: typeof e.wallMs === "number" ? e.wallMs : 0,
+          cpuMs: typeof e.cpuMs === "number" ? e.cpuMs : null,
+          ratio: typeof e.ratio === "number" ? e.ratio : null,
+        };
       continue;
     }
     if (e.kind === "block") {
@@ -159,6 +193,12 @@ export function summarizeFreeze(events, opts = {}) {
     bucket[which] += 1;
     total[which] += 1;
     const phase = phaseOf(e);
+    // A sync call at or over the gate IS a block: its own duration is the gap,
+    // measured directly, so no sampler and no scheduler can hide it. Counted
+    // here rather than from the sampled gap, which on a descheduled host can be
+    // much longer than the call and would then not look "spanned" at all.
+    if (which === "syncSpawn" && (e.ms ?? 0) >= (opts.blockMs ?? BLOCK_GATE_MS))
+      syncOverGate[phase] += 1;
     const byPhase = ownersByPhase[phase];
     let phaseBucket = byPhase[owner];
     if (!phaseBucket) {
@@ -192,10 +232,18 @@ export function summarizeFreeze(events, opts = {}) {
   /** @param {"startup" | "idle"} phase */
   const bandOf = (phase) => {
     const inPhase = blocks.filter((b) => b.phase === phase);
+    const qualified = inPhase.filter((b) => b.ms >= gateMs && b.qualified);
     return {
       over20: inPhase.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
       overGate: inPhase.filter((b) => b.ms >= gateMs).length,
-      qualified: inPhase.filter((b) => b.ms >= gateMs && b.qualified).length,
+      qualified: qualified.length,
+      // Two classes. A sync call over the gate is deterministic evidence, and
+      // it is counted from the call itself (its duration), not from the sampled
+      // gap: on a descheduled host the gap is longer than the call. A block
+      // with no sync call behind it is only cpu time, and that is the class the
+      // repeat rule and the validity rule apply to.
+      qualifiedSpanning: syncOverGate[phase],
+      qualifiedUnspanned: qualified.filter((b) => !b.spanning).length,
       maxMs: inPhase.length ? Math.max(...inPhase.map((b) => b.ms)) : 0,
     };
   };
@@ -213,6 +261,8 @@ export function summarizeFreeze(events, opts = {}) {
     owners,
     ownersByPhase,
     run: opts.run ?? null,
+    calibration,
+    pressure: opts.pressure ?? null,
     callSites: [...sites.values()].sort(
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
@@ -336,6 +386,8 @@ export function medianSummary(runs) {
     // How pi ended is a fact about one process, not a median: keep the last
     // run's, which is the one whose idle tail was cut short if any was.
     run: use[use.length - 1].run ?? null,
+    calibration: worstCalibration(use),
+    pressure: worstPressure(use),
     callSites: medianCallSites(use),
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so
@@ -356,6 +408,53 @@ export function medianSummary(runs) {
       dropped: Math.max(...use.map((r) => r.blocks.dropped)),
     },
   };
+}
+
+/**
+ * The worst calibration pass per phase over several runs: a run whose own cpu
+ * loop was descheduled is the one a reader must see, so this is a maximum and
+ * the gate reads the per-run values, not this summary.
+ * @param {FreezeSummary[]} runs
+ * @returns {{ startup: Calibration | null, idle: Calibration | null }}
+ */
+export function worstCalibration(runs) {
+  /** @param {"startup" | "idle"} where @returns {Calibration | null} */
+  const of = (where) => {
+    const list = runs
+      .map((r) => r.calibration?.[where])
+      .filter((c) => c !== null && c !== undefined);
+    if (!list.length) return null;
+    return list.reduce((a, b) => ((b.ratio ?? 0) > (a.ratio ?? 0) ? b : a));
+  };
+  return { startup: of("startup"), idle: of("idle") };
+}
+
+/**
+ * The worst host pressure over several runs: the rule reads a maximum, because
+ * one loaded run makes the block count untrustworthy.
+ * @param {FreezeSummary[]} runs
+ * @returns {HostPressure | null}
+ */
+function worstPressure(runs) {
+  const list = /** @type {HostPressure[]} */ (
+    runs.map((r) => r.pressure).filter((p) => p !== null && p !== undefined)
+  );
+  if (!list.length) return null;
+  /** @param {number | null} a @param {number | null} b @returns {number | null} */
+  const max = (a, b) =>
+    a === null || a === undefined
+      ? (b ?? null)
+      : b === null || b === undefined
+        ? a
+        : Math.max(a, b);
+  return list.reduce((a, b) => ({
+    loadPerCore: max(a.loadPerCore, b.loadPerCore),
+    cpuSome10: max(a.cpuSome10, b.cpuSome10),
+    cpuFull10: max(a.cpuFull10, b.cpuFull10),
+    stealShare: max(a.stealShare, b.stealShare),
+    samples: a.samples,
+    platform: a.platform,
+  }));
 }
 
 /**
@@ -391,7 +490,7 @@ function medianCallSites(runs) {
  * Worst band over several runs: a block seen once still counts, so every
  * figure is a maximum, never a median.
  * @param {(Record<string, number> | undefined)[]} bands
- * @returns {{ over20: number, overGate: number, qualified: number, maxMs: number }}
+ * @returns {{ over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }}
  */
 function maxBand(bands) {
   /** @param {string} k */
@@ -400,6 +499,8 @@ function maxBand(bands) {
     over20: get("over20"),
     overGate: get("overGate"),
     qualified: get("qualified"),
+    qualifiedSpanning: get("qualifiedSpanning"),
+    qualifiedUnspanned: get("qualifiedUnspanned"),
     maxMs: get("maxMs"),
   };
 }
