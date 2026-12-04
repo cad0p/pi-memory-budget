@@ -28,7 +28,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Profile startup (vanilla, 1 ms sampling)
         run: |
-          pnpm exec pi-memory-budget freeze \
+          node src/cli.mjs freeze \
             --scenarios fresh \
             --runs 1 \
             --idle-ms 500 \
