@@ -84,14 +84,26 @@ export async function runFreeze(o, hooks = {}) {
   const piDirs = piRoots(pi, o.cwd);
   // C4 compares rewrites where an extension would make them: pi's agent dir
   // (its cache files, the alias cache, the session index) and the run's cwd.
+  // Both each root and its realpath: on macOS /var is a symlink to
+  // /private/var, and the path a write carries may be either form.
   const c4Roots = [
-    path.join(os.homedir(), ".pi", "agent"),
-    path.join(o.cwd),
-    // The e2e suite points this at its scratch dir, so the C4 fixture never
-    // writes into the repository or the real agent dir.
-    ...(process.env.PMB_FREEZE_C4_EXTRA ?? "")
-      .split(path.delimiter)
-      .filter(Boolean),
+    ...new Set(
+      [
+        path.join(os.homedir(), ".pi", "agent"),
+        path.join(o.cwd),
+        // The e2e suite points this at its scratch dir, so the C4 fixture never
+        // writes into the repository or the real agent dir.
+        ...(process.env.PMB_FREEZE_C4_EXTRA ?? "")
+          .split(path.delimiter)
+          .filter(Boolean),
+      ].flatMap((p) => {
+        try {
+          return [p, fs.realpathSync(p)];
+        } catch {
+          return [p];
+        }
+      }),
+    ),
   ];
   log(
     `owners: ${roots.map((r) => r.id).join(", ") || "(none)"}; pi core: ${piDirs.join(", ") || "(matched by path shape)"}`,
