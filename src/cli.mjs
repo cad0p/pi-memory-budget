@@ -142,9 +142,12 @@ export async function main(argv) {
           // An explicit --scenarios wins over freeze.scenarios: the person at
           // the terminal asked for those, and a gate that silently ran a
           // different set would make its exit code hard to trust.
-          scenarios: /** @type {("fresh" | "resume")[]} */ (
-            a.scenariosGiven ? a.scenarios : (gate?.scenarios ?? a.scenarios)
-          ),
+          scenarios:
+            /** @type {import("./freeze-scenarios.mjs").FreezeScenario[]} */ (
+              a.scenariosGiven ? a.scenarios : (gate?.scenarios ?? a.scenarios)
+            ),
+          profile: a.profile,
+          profileDir: a.profileDir,
           runs: o.runs,
           sessionMb: o.sessionMb,
           seed: o.seed,

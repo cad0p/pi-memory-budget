@@ -152,6 +152,9 @@ export class UsageError extends Error {}
  * @property {string | undefined} json
  * @property {string | undefined} fixturesDir
  * @property {boolean} record write the measured counts into freeze.expect
+ * @property {boolean} profile write a V8 CPU profile of the startup phase
+ * @property {string | undefined} profileDir keep the profiles here (default: the
+ *   run's temp dir, removed with it)
  * @property {boolean} scenariosGiven --scenarios was passed explicitly, so it wins
  *   over freeze.scenarios in the config
  * @property {boolean} quiet
@@ -191,6 +194,8 @@ export function parseFreezeArgs(argv) {
         json: { type: "string" },
         "fixtures-dir": { type: "string" },
         record: { type: "boolean" },
+        profile: { type: "boolean" },
+        "profile-dir": { type: "string" },
         quiet: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -245,6 +250,8 @@ export function parseFreezeArgs(argv) {
     quiet: v.quiet ?? false,
     help: v.help ?? false,
     record: v.record ?? false,
+    profile: v.profile ?? false,
+    profileDir: v["profile-dir"],
     scenariosGiven: v.scenarios !== undefined,
     scenarios: /** @type {("fresh" | "resume")[]} */ (scenarios),
     idleMs: num(v["idle-ms"], "idle-ms", { min: 100 }) ?? 2000,

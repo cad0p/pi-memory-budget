@@ -49,6 +49,9 @@ import { runSetup } from "./setup.mjs";
  *   block before it can fail a build (`freeze.repeat`, default 2)
  * @property {import("./freeze-validity.mjs").ValidityThresholds} [validity] the
  *   thresholds the run's own validity signals are judged against
+ * @property {boolean} [profile] write a V8 CPU profile of the startup phase
+ * @property {string} [profileDir] copy each profile here before the work dir
+ *   (and with it the raw profile) is removed
  */
 
 /**
@@ -137,6 +140,8 @@ export async function runFreeze(o, hooks = {}) {
   const workDir = fs.mkdtempSync(path.join(o.fixturesDir, "freeze-"));
   /** @type {FreezeResult["scenarios"]} */
   const scenarios = {};
+  /** @type {string[]} */
+  const profiles = [];
   /** @type {FreezeResult["validity"]} */
   const validity = {};
   try {
@@ -187,6 +192,7 @@ export async function runFreeze(o, hooks = {}) {
             bigFsKb: o.bigFsKb,
             sampleMs: o.sampleMs,
             extraArgs: o.piArgs,
+            profile: o.profile,
             scenario,
             script:
               scenario === "turn"
@@ -206,6 +212,19 @@ export async function runFreeze(o, hooks = {}) {
                     ]
                   : undefined,
           });
+          if (r.profileFile) {
+            if (o.profileDir) {
+              fs.mkdirSync(o.profileDir, { recursive: true });
+              const dest = path.join(
+                o.profileDir,
+                `${scenario}-${name}-${run}.cpuprofile`,
+              );
+              fs.copyFileSync(r.profileFile, dest);
+              profiles.push(dest);
+            } else {
+              profiles.push(r.profileFile);
+            }
+          }
           const s = summarizeFreeze(r.events, {
             blockMs: o.blockMs,
             pressure: r.pressure,
@@ -280,6 +299,7 @@ export async function runFreeze(o, hooks = {}) {
     repeat: Math.max(1, o.repeat ?? 2),
     validityThresholds: o.validity ?? FREEZE_VALIDITY_DEFAULTS,
     blockAdvisoryMs: BLOCK_ADVISORY_MS,
+    profiles,
     sessionMb: o.sessionMb,
     seed: o.seed,
     shape: o.shape,

@@ -1,0 +1,47 @@
+name: Profile vanilla startup
+
+# Diagnostic, never a gate: label a PR "profile-startup" (or run it from the
+# Actions tab) to collect a V8 CPU profile of vanilla pi's startup phase on an
+# idle ubuntu-latest runner. The freeze gate stays on the counts; this is how a
+# block with no call site gets attributed to pi's own modules.
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'profile-startup'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Profile startup (vanilla, 1 ms sampling)
+        run: |
+          pnpm exec pi-memory-budget freeze \
+            --scenarios fresh \
+            --runs 1 \
+            --idle-ms 500 \
+            --extension test/fixtures/freeze/ext-clean.js \
+            --profile \
+            --profile-dir "$PWD/profiles" \
+            --json profile.json \
+            --report profile.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: startup-profile
+          path: |
+            profiles/
+            profile.md
+            profile.json
