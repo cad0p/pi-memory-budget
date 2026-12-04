@@ -454,7 +454,11 @@ test("parseFreezeArgs: defaults, scenarios, and the validations that matter", ()
     "no --runs means the subcommand default of 1",
   );
   assert.equal(a.idleMs, 2000);
-  assert.equal(a.bigFsKb, 256);
+  assert.equal(
+    a.bigFsKb,
+    undefined,
+    "undefined, so freeze.thresholds.bigSyncFsKb is the next default",
+  );
   assert.equal(a.sampleMs, 10);
   assert.equal(
     a.sessionMb,
@@ -470,7 +474,13 @@ test("parseFreezeArgs: defaults, scenarios, and the validations that matter", ()
       "--runs",
       "2",
     ]),
-    { ...a, extensions: ["e"], scenarios: ["resume"], runs: 2 },
+    {
+      ...a,
+      extensions: ["e"],
+      scenarios: ["resume"],
+      runs: 2,
+      scenariosGiven: true,
+    },
   );
   assert.throws(
     () => parseFreezeArgs(["--scenarios", "long"]),

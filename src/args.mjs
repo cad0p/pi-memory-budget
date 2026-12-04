@@ -147,11 +147,13 @@ export class UsageError extends Error {}
  * @property {string | undefined} json
  * @property {string | undefined} fixturesDir
  * @property {boolean} record write the measured counts into freeze.expect
+ * @property {boolean} scenariosGiven --scenarios was passed explicitly, so it wins
+ *   over freeze.scenarios in the config
  * @property {boolean} quiet
  * @property {boolean} help
  * @property {("fresh" | "resume")[]} scenarios
  * @property {number} idleMs
- * @property {number} bigFsKb
+ * @property {number | undefined} bigFsKb
  * @property {number} sampleMs
  */
 
@@ -238,9 +240,12 @@ export function parseFreezeArgs(argv) {
     quiet: v.quiet ?? false,
     help: v.help ?? false,
     record: v.record ?? false,
+    scenariosGiven: v.scenarios !== undefined,
     scenarios: /** @type {("fresh" | "resume")[]} */ (scenarios),
     idleMs: num(v["idle-ms"], "idle-ms", { min: 100 }) ?? 2000,
-    bigFsKb: num(v["big-fs-kb"], "big-fs-kb", { min: 1 }) ?? 256,
+    // undefined, not 256: freeze.thresholds.bigSyncFsKb is the next default in
+    // the chain, and a hard 256 here would silently override the config.
+    bigFsKb: num(v["big-fs-kb"], "big-fs-kb", { min: 1 }),
     sampleMs: num(v["sample-ms"], "sample-ms", { min: 1 }) ?? 10,
   };
 }

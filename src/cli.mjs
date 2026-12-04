@@ -123,9 +123,12 @@ export async function main(argv) {
           // freezeSetup, never the memory run's setup: the same key would
           // otherwise drive both subcommands' "fresh"
           setup: o.freezeSetup,
-          scenarios: gate
-            ? /** @type {("fresh" | "resume")[]} */ (gate.scenarios)
-            : a.scenarios,
+          // An explicit --scenarios wins over freeze.scenarios: the person at
+          // the terminal asked for those, and a gate that silently ran a
+          // different set would make its exit code hard to trust.
+          scenarios: /** @type {("fresh" | "resume")[]} */ (
+            a.scenariosGiven ? a.scenarios : (gate?.scenarios ?? a.scenarios)
+          ),
           runs: o.runs,
           sessionMb: o.sessionMb,
           seed: o.seed,
