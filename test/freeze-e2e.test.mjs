@@ -489,6 +489,38 @@ test(
   },
 );
 
+test(
+  "the turn scenario answers a prompt with the scripted provider and gates only the turn phase",
+  { skip, timeout: 900000 },
+  () => {
+    const r = runFreeze([
+      "--extension",
+      fx("ext-clean.js"),
+      "--scenarios",
+      "turn",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(r.json.meta.scenarios, ["turn"]);
+    const s = r.json.scenarios.turn;
+    assert.ok(s, "the turn scenario ran");
+    // The scripted provider's one sync spawn proves the turn phase was open
+    // for the whole model request; it is the harness's work, so it attributes
+    // outside the measured extension and cancels against vanilla.
+    assert.ok(
+      (s.candidate.ownersByPhase.turn?.node?.syncSpawn ?? 0) >= 1,
+      `the turn phase counted the scripted answer: ${JSON.stringify(s.candidate.ownersByPhase)}`,
+    );
+    assert.equal(
+      s.vanilla.ownersByPhase.turn?.node?.syncSpawn,
+      s.candidate.ownersByPhase.turn?.node?.syncSpawn,
+      "vanilla runs the same scripted provider",
+    );
+    // The extension's startup phase is untouched by the turn.
+    assert.equal(s.candidate.ownersByPhase.startup["fx-freeze"].syncSpawn, 0);
+    assert.match(r.md, /Phase turn, candidate \/ vanilla/);
+  },
+);
+
 /** @param {string} name @param {Record<string, unknown>} freeze */
 function freezeConfig(name, freeze) {
   const file = path.join(dir, name);

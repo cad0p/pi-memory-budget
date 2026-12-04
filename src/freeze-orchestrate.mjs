@@ -32,7 +32,7 @@ import { runSetup } from "./setup.mjs";
  *   freeze scenarios only: the memory run's setup keys are its own, so a
  *   setup.fresh written for the memory run cannot silently drive a freeze
  *   scenario, and a resume-only hook is expressible
- * @property {("fresh" | "resume")[]} scenarios
+ * @property {import("./freeze-scenarios.mjs").FreezeScenario[]} scenarios
  * @property {number} runs
  * @property {number} sessionMb
  * @property {number} seed
@@ -188,6 +188,23 @@ export async function runFreeze(o, hooks = {}) {
             sampleMs: o.sampleMs,
             extraArgs: o.piArgs,
             scenario,
+            script:
+              scenario === "turn"
+                ? [{ text: "pmb-ok", sync: true }]
+                : scenario === "child"
+                  ? [
+                      {
+                        tool: "Agent",
+                        args: {
+                          prompt: "Reply with ok",
+                          description: "freeze child",
+                          subagent_type: "general-purpose",
+                        },
+                      },
+                      { text: "child-ok" },
+                      { text: "parent-done" },
+                    ]
+                  : undefined,
           });
           const s = summarizeFreeze(r.events, {
             blockMs: o.blockMs,

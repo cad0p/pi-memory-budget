@@ -23,14 +23,23 @@ import {
 /** A global key, so a reloaded factory reuses the same file descriptor and
  * never double-wraps the runtime prototype. */
 const STATE = Symbol.for("pmb.freeze.harness");
+/** The harness's public seam, a different key from the state above: the
+ * scripted provider reads it, and a child bind re-runs the factory (the state
+ * must survive that, the interface object is replaced). */
+const HARNESS = Symbol.for("pmb.freeze.harness.api");
 
 export default function freezeHarness(pi) {
   const out = process.env.PMB_HARNESS_OUT;
-  /** @type {{ fd: number | null, wrapped: boolean, lastRegistration: { owner: string, at: number } | null }} */
+  /**
+   * @type {{ fd: number | null, wrapped: boolean, lastRegistration: { owner: string, at: number } | null, phase: string, parentSessionId: string | null, childOpen: boolean }}
+   */
   const state = /** @type {any} */ (globalThis)[STATE] ?? {
     fd: null,
     wrapped: false,
     lastRegistration: null,
+    phase: "startup",
+    parentSessionId: null,
+    childOpen: false,
   };
   /** @type {any} */ (globalThis)[STATE] = state;
   if (state.fd === null && out) {
@@ -64,6 +73,59 @@ export default function freezeHarness(pi) {
       // the harness must never break pi
     }
   }
+
+  /** @param {string} name */
+  const setPhase = (name) => {
+    state.phase = name;
+    const seam = /** @type {any} */ (globalThis)[
+      Symbol.for("pmb.freeze.probe")
+    ];
+    if (typeof seam?.setPhase === "function") seam.setPhase(name);
+  };
+
+  /** The child phase ends at the child's first model request, not when the
+   * parent's Agent tool returns: what a child costs to start is the work
+   * between the tool call and the child asking the model for its first turn. */
+  const closeChild = () => {
+    if (!state.childOpen) return;
+    state.childOpen = false;
+    setPhase("idle");
+    emit({ kind: "harnessChild", owner: "pmb-harness", step: "done" });
+  };
+
+  /** The scripted provider calls this on every model request. The first one
+   * in the turn phase is the parent's; while the child phase is open, a
+   * request from another session id is the child's first. */
+  const harness = {
+    /** @param {string | undefined} sessionId */
+    noteModelRequest(sessionId) {
+      if (state.phase === "child") {
+        if (state.parentSessionId === null)
+          state.parentSessionId = sessionId ?? null;
+        else if (!sessionId || sessionId !== state.parentSessionId)
+          closeChild();
+      } else if (state.phase === "turn" && state.parentSessionId === null) {
+        state.parentSessionId = sessionId ?? null;
+      }
+    },
+    phase: () => state.phase,
+  };
+  /** @type {any} */ (globalThis)[HARNESS] = harness;
+
+  pi.on("tool_execution_start", (/** @type {any} */ event) => {
+    if (String(event?.toolName) !== "Agent" || state.phase !== "turn") return;
+    state.childOpen = true;
+    setPhase("child");
+    emit({ kind: "harnessChild", owner: "pmb-harness", step: "start" });
+  });
+
+  pi.on("agent_end", () => {
+    // A child can start after the parent's first turn ended (it runs in the
+    // background): an open child phase is closed by its first request, never
+    // by the parent's agent_end. The turn phase itself closes here.
+    if (state.phase === "turn") setPhase("idle");
+    emit({ kind: "harnessTurn", owner: "pmb-harness", step: "done" });
+  });
 
   // Proof that a reload really re-evaluated the extension set: one event per
   // factory execution, under an owner the gate never charges.
@@ -209,6 +271,16 @@ export default function freezeHarness(pi) {
       owner: "pmb-harness",
       reason,
     });
+  });
+
+  pi.registerCommand("pmb-turn", {
+    description:
+      "Freeze harness: open the turn phase before the driver sends its prompt",
+    handler: async () => {
+      state.parentSessionId = null;
+      setPhase("turn");
+      emit({ kind: "harnessTurn", owner: "pmb-harness", step: "start" });
+    },
   });
 
   pi.registerCommand("pmb-reload", {
