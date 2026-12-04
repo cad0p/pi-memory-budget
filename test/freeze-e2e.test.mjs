@@ -377,6 +377,117 @@ test(
   },
 );
 
+test(
+  "the reload scenario re-evaluates the extension inside the reload phase",
+  { skip, timeout: 900000 },
+  () => {
+    const r = runFreeze([
+      "--extension",
+      fx("ext-reload-work.js"),
+      "--scenarios",
+      "reload",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(r.json.meta.scenarios, ["reload"]);
+    const s = r.json.scenarios.reload;
+    assert.ok(s, "the reload scenario ran");
+    assert.ok(
+      s.candidate.factories >= 2,
+      `ctx.reload() re-ran the extension factories: ${JSON.stringify(s.candidate.factories)}`,
+    );
+    assert.equal(
+      s.candidate.ownersByPhase.reload?.["fx-freeze"]?.moduleReEvals,
+      1,
+      `the factory was re-evaluated once in the reload phase: ${JSON.stringify(s.candidate.ownersByPhase)}`,
+    );
+    assert.equal(
+      s.candidate.ownersByPhase.reload?.["fx-freeze"]?.syncSpawn,
+      1,
+      `the reload factory's sync spawn is charged to reload, not shutdown: ${JSON.stringify(s.candidate.ownersByPhase)}`,
+    );
+    assert.equal(
+      s.candidate.ownersByPhase.shutdown?.["fx-freeze"]?.syncSpawn ?? 0,
+      0,
+      "a reload's internal session_shutdown is reload work, not shutdown work",
+    );
+    // the first load's spawn stayed in startup: the phases are not merged
+    assert.equal(s.candidate.ownersByPhase.startup["fx-freeze"].syncSpawn, 1);
+    // vanilla loads no extension, so it can never own the fixture's reload work
+    assert.equal("fx-freeze" in s.vanilla.ownersByPhase.reload, false);
+  },
+);
+
+test(
+  "the timer scenario fires an armed long timer and charges its work to timer",
+  { skip, timeout: 900000 },
+  () => {
+    const r = runFreeze([
+      "--extension",
+      fx("ext-timer-work.js"),
+      "--scenarios",
+      "timer",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(r.json.meta.scenarios, ["timer"]);
+    const s = r.json.scenarios.timer;
+    assert.ok(s, "the timer scenario ran");
+    const startup = s.candidate.ownersByPhase.startup["fx-freeze"];
+    assert.equal(
+      startup.longLivedTimers,
+      1,
+      `the 60 s timeout was reported armed at the startup close: ${JSON.stringify(startup)}`,
+    );
+    assert.equal(
+      s.candidate.ownersByPhase.timer?.["fx-freeze"]?.syncSpawn,
+      1,
+      `the fired timer's sync spawn is charged to timer: ${JSON.stringify(s.candidate.ownersByPhase)}`,
+    );
+    assert.equal(
+      s.candidate.ownersByPhase.startup["fx-freeze"].syncSpawn,
+      0,
+      "arming a timer does no sync spawn; only firing it does",
+    );
+  },
+);
+
+test(
+  "the shutdown scenario runs session_shutdown handlers in the shutdown phase and lets pi exit",
+  { skip, timeout: 900000 },
+  () => {
+    const r = runFreeze([
+      "--extension",
+      fx("ext-shutdown-work.js"),
+      "--scenarios",
+      "shutdown",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(r.json.meta.scenarios, ["shutdown"]);
+    const s = r.json.scenarios.shutdown;
+    assert.ok(s, "the shutdown scenario ran");
+    // new_session emits one session_shutdown (reason new) and disposing pi on
+    // closed stdin a second (reason quit): both are shutdown work, so two is
+    // the honest count, and at least one proves the phase was open.
+    assert.ok(
+      (s.candidate.ownersByPhase.shutdown?.["fx-freeze"]?.syncSpawn ?? 0) >= 1,
+      `the session_shutdown handler's sync spawn is charged to shutdown: ${JSON.stringify(s.candidate.ownersByPhase)}`,
+    );
+    assert.equal(
+      s.candidate.run?.exitedDuringMeasurement,
+      false,
+      "the shutdown scenario ends its own process; that is not a truncated idle tail",
+    );
+    assert.equal(
+      s.candidate.run?.code,
+      0,
+      "pi exits cleanly after stdin closes",
+    );
+    assert.ok(
+      s.candidate.startupMs !== null && s.candidate.startupMs > 0,
+      "pi answered get_state before the shutdown it drove",
+    );
+  },
+);
+
 /** @param {string} name @param {Record<string, unknown>} freeze */
 function freezeConfig(name, freeze) {
   const file = path.join(dir, name);

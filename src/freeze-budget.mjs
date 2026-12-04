@@ -9,7 +9,11 @@
 import fs from "node:fs";
 import { UsageError } from "./args.mjs";
 import { NON_EXTENSION_OWNERS } from "./freeze.mjs";
-import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
+import {
+  FREEZE_SCENARIOS,
+  freezeGatePhase,
+  isFreezeScenario,
+} from "./freeze-scenarios.mjs";
 import { FREEZE_VALIDITY_DEFAULTS } from "./freeze-validity.mjs";
 
 /** Counters a freeze budget may name. */
@@ -346,7 +350,7 @@ export function resolveFreezeConfig(raw, opts) {
  *   been banded at; a mismatch is refused rather than silently judged at the
  *   probe's default
  * @param {number} [repeat] how many valid runs confirm an unspanned block
- * @returns {{ byOwner: Record<string, GateCounts>, any: GateCounts, blocks: ReturnType<typeof confirmedBlocks> | null }}
+ * @returns {{ byOwner: Record<string, GateCounts>, any: GateCounts, blocks: ReturnType<typeof confirmedBlocks> | null, phase: string }}
  */
 export function measureStartup(result, scenario, thresholds, repeat = 2) {
   const s = result.scenarios[scenario];
@@ -359,9 +363,10 @@ export function measureStartup(result, scenario, thresholds, repeat = 2) {
     throw new UsageError(
       `the ${scenario} run banded its blocks at ${summaryGate} ms but freeze.thresholds.blockMs is ${thresholds.blockMs}: the run must be banded at the gate it is judged by`,
     );
+  const phase = freezeGatePhase(scenario);
   /** @type {Record<string, GateCounts>} */
   const byOwner = {};
-  for (const row of result.deltas[scenario]?.startup ?? []) {
+  for (const row of result.deltas[scenario]?.[phase] ?? []) {
     const counts = /** @type {GateCounts} */ ({
       ...row.delta,
       syncSpawn: row.delta.syncSpawn ?? 0,
@@ -381,6 +386,7 @@ export function measureStartup(result, scenario, thresholds, repeat = 2) {
       qualifiedBlocks: blocks ? blocks.confirmed : 0,
     },
     blocks,
+    phase,
   };
 }
 
@@ -404,6 +410,7 @@ export function confirmedBlocks(result, scenario, repeat) {
   const s = result.scenarios[scenario];
   const candRuns = s?.runs?.candidate ?? [];
   const vanRuns = s?.runs?.vanilla ?? [];
+  const phase = freezeGatePhase(scenario);
   const n = Math.min(candRuns.length, vanRuns.length);
   const validity = result.validity?.[scenario];
   if (!n || !validity) {
@@ -432,8 +439,8 @@ export function confirmedBlocks(result, scenario, repeat) {
   let vanillaUnspanned = 0;
   for (const rv of validity.runs) {
     const i = rv.run - 1;
-    const c = candRuns[i]?.blocks?.byPhase?.startup;
-    const v = vanRuns[i]?.blocks?.byPhase?.startup;
+    const c = candRuns[i]?.blocks?.byPhase?.[phase];
+    const v = vanRuns[i]?.blocks?.byPhase?.[phase];
     spanning = Math.max(
       spanning,
       Math.max(0, (c?.qualifiedSpanning ?? 0) - (v?.qualifiedSpanning ?? 0)),

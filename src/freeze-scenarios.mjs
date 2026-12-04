@@ -1,12 +1,52 @@
-// The freeze scenarios of step 1. Scenarios that need a driver (turn, child,
-// reload, shutdown, timer) arrive in later steps of the approved plan.
+// The freeze scenarios and the phase each one gates.
+//
+// fresh/resume read the startup phase. The driver scenarios read the phase
+// they drive: reload is the work `ctx.reload()` does, shutdown the
+// session_shutdown handlers, timer what an armed long timer does when it fires.
+// A count outside its own scenario's phase is reported and never gates, so a
+// background tick cannot decide a startup build.
 
-/** Scenarios a freeze run can execute today. */
-export const FREEZE_SCENARIOS = Object.freeze(["fresh", "resume"]);
+/** Scenarios a freeze run can execute. */
+export const FREEZE_SCENARIOS = Object.freeze([
+  "fresh",
+  "resume",
+  "reload",
+  "shutdown",
+  "timer",
+]);
+
+/** The global phases an event can carry, in report order. */
+export const FREEZE_PHASES = Object.freeze([
+  "startup",
+  "reload",
+  "shutdown",
+  "timer",
+  "idle",
+]);
+
+/**
+ * The phase a scenario's counts are gated in.
+ * @type {Record<string, string>}
+ */
+export const FREEZE_GATE_PHASE = Object.freeze({
+  fresh: "startup",
+  resume: "startup",
+  reload: "reload",
+  shutdown: "shutdown",
+  timer: "timer",
+});
+
+/**
+ * @param {unknown} scenario
+ * @returns {string}
+ */
+export function freezeGatePhase(scenario) {
+  return FREEZE_GATE_PHASE[String(scenario)] ?? "startup";
+}
 
 /**
  * @param {unknown} name
- * @returns {name is "fresh" | "resume"}
+ * @returns {name is "fresh" | "resume" | "reload" | "shutdown" | "timer"}
  */
 export function isFreezeScenario(name) {
   return typeof name === "string" && FREEZE_SCENARIOS.includes(name);

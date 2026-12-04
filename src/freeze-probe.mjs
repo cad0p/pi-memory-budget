@@ -117,7 +117,7 @@ function run() {
   const probeFile = import.meta.filename;
   const nodeDir = process.execPath.replace(/\/[^/]*$/, "");
 
-  /** @type {"startup" | "idle" | "timer"} */
+  /** @type {"startup" | "idle" | "reload" | "shutdown" | "timer"} */
   let phase = "startup";
   /** Iterations of the calibration loop that cost ~CALIBRATION_TARGET_MS of CPU. */
   let calibrationIters = 0;
@@ -785,6 +785,16 @@ function run() {
     },
     /** @returns {string} */
     phase: () => phase,
+    /**
+     * The scenario driver flips the phase around work the probe cannot see
+     * (a reload, a shutdown). Seriality is pi's: it processes RPC commands one
+     * at a time, and the harness command owns the transition.
+     * @param {"startup" | "reload" | "shutdown" | "timer" | "idle"} to
+     */
+    setPhase(to) {
+      phase = to;
+      emit({ kind: "phase", to, why: "harness" });
+    },
   };
   /** @type {any} */ (globalThis)[Symbol.for("pmb.freeze.probe")] = seam;
 

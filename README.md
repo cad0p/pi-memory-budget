@@ -160,16 +160,16 @@ The probe also samples the event loop (default every 10 ms, `--sample-ms`) and b
 - **the extension's own sync call at or over the gate** (`spawnSync`/`execSync`/`execFileSync`, a large sync fs read or write). The call's own duration is the gap, measured directly, so no sampler and no scheduler can hide it, and the block counts on any host. `syncSpawn` counts the call and `bigSyncFs` counts its size, neither says how long it blocked: the block row is that second claim, and it is why declaring a 2 MiB read does not excuse a 200 ms freeze. A call owned by `pi-core`, `node` or `unknown` is never charged this way either.
 - **a gap the process's own CPU covered at least half of**, with no sync call behind it. This is the shape a busy loop has. It is the one count that depends on the host: a descheduled process makes gaps with no help from any extension, so it is judged only on runs whose own validity signals say the host was quiet, and only when it repeats (see *Valid runs and the block gate*).
 
-Scenarios: `fresh` (`--no-session`) and `resume` (a copy of a generated session fixture). Each scenario runs vanilla pi and the candidate pi sequentially, never concurrently, without the GC harness (its forced major GCs would trip the block sampler), offline and with the same isolation flags as the memory run. The freeze run defaults to **2 runs per configuration** (`--runs`): the block gate needs a repeat to confirm a CPU-only block, and one run could never do it.
+Scenarios: `fresh` (`--no-session`), `resume` (a copy of a generated session fixture), and the driven phases `reload` (`ctx.reload()`, re-evaluating the extension set), `shutdown` (`new_session`, then stdin close, so pi's `session_shutdown` handlers run and the process exits), and `timer` (each long-lived timer armed during startup is fired once). Each scenario runs vanilla pi and the candidate pi sequentially, never concurrently, without the GC harness (its forced major GCs would trip the block sampler), offline and with the same isolation flags as the memory run. A scenario gates the phase it drives: `fresh`/`resume` read `startup`, `reload` reads `reload`, `shutdown` reads `shutdown`, `timer` reads `timer`; everything outside that phase is reported and never decides the scenario's build. The freeze run defaults to **2 runs per configuration** (`--runs`): the block gate needs a repeat to confirm a CPU-only block, and one run could never do it.
 
 ```bash
-pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] [--runs <n>]
+pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume,reload,shutdown,timer] [--runs <n>]
   [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
   [--seed <n>] [--shape <default|rewound|compacted>] [--pi <cmd>] [--pi-arg <arg>]
   [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>] [--record]
 ```
 
-**With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **startup phase only**, candidate minus vanilla, per owner — background work that lands in `idle` is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing. The block row is the one whose measured count is not zero for every clean extension: on ubuntu-latest pi blocks its own main thread past the 75 ms gate in every run (158-175 ms measured, unattributed, no sync call behind it), so loading a clean extension moves the candidate-minus-vanilla count by one. `--record` may declare that measured count, which turns the row into a ratchet — a regression adds a whole block on top and fails — while a block a sync call of the extension spans is never recorded and stays deterministic evidence.
+**With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **scenario's own phase** (see *Scenarios* above), candidate minus vanilla, per owner — background work that lands in `idle` or another phase is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing. The block row is the one whose measured count is not zero for every clean extension: on ubuntu-latest pi blocks its own main thread past the 75 ms gate in every run (158-175 ms measured, unattributed, no sync call behind it), so loading a clean extension moves the candidate-minus-vanilla count by one. `--record` may declare that measured count, which turns the row into a ratchet — a regression adds a whole block on top and fails — while a block a sync call of the extension spans is never recorded and stays deterministic evidence.
 
 ```json
 {
@@ -249,7 +249,7 @@ pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --reco
 
 `setup` in `budget.json` drives the memory cases and its keys are validated against them; the freeze scenarios read `freezeSetup` instead (`{"*": "…"}` or a key per scenario, `fresh`/`resume`). Two keys, not one: a hook written for the memory run's `fresh` must not silently also drive the freeze run's `fresh`.
 
-Not yet (see the approved plan in the vault): module re-evaluations, provider registrations, identical rewrites and long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution.
+Not yet (see the approved plan in the vault): the `turn` and `child` scenarios, the scripted provider, and CPU-profile attribution.
 
 ### Freezing regressions in CI
 

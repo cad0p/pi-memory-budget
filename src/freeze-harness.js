@@ -193,10 +193,21 @@ export default function freezeHarness(pi) {
   );
 
   pi.on("session_shutdown", (/** @type {any} */ event) => {
+    const reason = String(event?.reason ?? "");
+    // A reload emits session_shutdown too, but that work is the reload phase:
+    // the /pmb-reload command already opened it and closes it after ctx.reload()
+    // resolves. Flipping to shutdown here would charge the re-evaluation to the
+    // shutdown scenario's counters instead.
+    if (reason !== "reload") {
+      const seam = /** @type {any} */ (globalThis)[
+        Symbol.for("pmb.freeze.probe")
+      ];
+      if (typeof seam?.setPhase === "function") seam.setPhase("shutdown");
+    }
     emit({
       kind: "harnessShutdown",
       owner: "pmb-harness",
-      reason: String(event?.reason ?? ""),
+      reason,
     });
   });
 
@@ -204,8 +215,16 @@ export default function freezeHarness(pi) {
     description:
       "Freeze harness: reload the extension set (drives the reload phase)",
     handler: async (/** @type {any} */ _args, /** @type {any} */ ctx) => {
+      const seam = /** @type {any} */ (globalThis)[
+        Symbol.for("pmb.freeze.probe")
+      ];
+      if (typeof seam?.setPhase === "function") seam.setPhase("reload");
       emit({ kind: "harnessReload", owner: "pmb-harness", step: "start" });
       await ctx.reload();
+      // ctx is stale after a reload, but the probe's seam is process-global:
+      // closing the phase here is exactly what the driver waits for.
+      if (typeof seam?.setPhase === "function") seam.setPhase("idle");
+      emit({ kind: "harnessReload", owner: "pmb-harness", step: "done" });
     },
   });
 

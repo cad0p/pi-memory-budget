@@ -609,7 +609,7 @@ test("parseFreezeArgs: defaults, scenarios, and the validations that matter", ()
     () => parseFreezeArgs(["--scenarios", "long"]),
     (e) =>
       e instanceof UsageError &&
-      /--scenarios must be a comma-separated subset of fresh,resume/.test(
+      /--scenarios must be a comma-separated subset of fresh,resume,reload,shutdown,timer/.test(
         e.message,
       ),
   );
@@ -628,7 +628,9 @@ test("parseFreezeArgs: defaults, scenarios, and the validations that matter", ()
     /Unknown option|unknown/i,
   );
   assert.equal(isFreezeScenario("fresh"), true);
-  assert.equal(isFreezeScenario("timer"), false);
+  assert.equal(isFreezeScenario("timer"), true);
+  assert.equal(isFreezeScenario("reload"), true);
+  assert.equal(isFreezeScenario("shutdown"), true);
 });
 
 test("probe: a sync subprocess and a main-thread block are counted, a 30 ms gap is only advisory", async () => {
