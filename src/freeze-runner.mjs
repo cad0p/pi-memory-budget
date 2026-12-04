@@ -78,6 +78,8 @@ export const FREEZE_HARNESS = fileURLToPath(
  * @property {number} [bigFsKb] sync fs size threshold in KiB (default 256)
  * @property {number} [sampleMs] probe's block sampler interval (default 10)
  * @property {string[]} [extraArgs]
+ * @property {string} [scenario] which scenario drives the run (default fresh):
+ *   reload/shutdown/timer send the harness command after the first reply
  */
 
 /**
@@ -202,6 +204,39 @@ export async function measureFreeze(spec) {
     }
   });
 
+  /** @param {Record<string, unknown>} msg */
+  const send = (msg) => {
+    if (!exited) child.stdin?.write(`${JSON.stringify(msg)}\n`);
+  };
+  /** @returns {any[]} the events written so far (probe and harness) */
+  const eventsSoFar = () => {
+    if (!fs.existsSync(spec.outFile)) return [];
+    /** @type {any[]} */
+    const out = [];
+    for (const line of fs.readFileSync(spec.outFile, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        out.push(JSON.parse(line));
+      } catch {
+        // a half-written last line while the writer appends is expected
+      }
+    }
+    return out;
+  };
+  /**
+   * @param {() => boolean} done
+   * @param {number} withinMs
+   */
+  const waitFor = async (done, withinMs) => {
+    const end = performance.now() + withinMs;
+    while (performance.now() < end) {
+      if (done()) return true;
+      if (exited) return false;
+      await sleep(50);
+    }
+    return false;
+  };
+
   let seq = 0;
   const pinger = setInterval(() => {
     if (exited) return;
@@ -218,14 +253,57 @@ export async function measureFreeze(spec) {
       throw new Error(
         `pi did not answer RPC get_state within ${readyTimeoutMs} ms${exited ? ` (exited after ${((exitT ?? 0) * 1000).toFixed(0)} ms)` : ""}\n${stderrTail}`,
       );
-    // Idle tail: everything an extension does after session_start is reported
-    // in the idle phase, never mixed into startup.
-    const tailEnd = performance.now() + idleMs;
-    while (!exited && performance.now() < tailEnd) await sleep(20);
-    // A pi that died during the tail produced a truncated idle phase. That is
-    // reported, never smoothed over: a crash after the first reply would
-    // otherwise leave a normal-looking report.
-    if (exited) exitedDuringMeasurement = true;
+    // Scenario driver: the phase is opened by the harness command, not by the
+    // runner, so the counts land where the work happened.
+    const scenario = spec.scenario ?? "fresh";
+    let expectedExit = false;
+    if (scenario === "reload") {
+      send({ id: "pmb-reload", type: "prompt", message: "/pmb-reload" });
+      const done = await waitFor(
+        () =>
+          eventsSoFar().some(
+            (e) => e.kind === "harnessReload" && e.step === "done",
+          ),
+        20000,
+      );
+      if (!done) throw new Error("the harness reload did not complete");
+    } else if (scenario === "timer") {
+      send({ id: "pmb-timers", type: "prompt", message: "/pmb-fire-timers" });
+      const done = await waitFor(
+        () => eventsSoFar().some((e) => e.kind === "harnessTimers"),
+        15000,
+      );
+      if (!done)
+        throw new Error("the timer scenario never reported its fired set");
+    } else if (scenario === "shutdown") {
+      expectedExit = true;
+      send({ id: "pmb-new", type: "new_session" });
+      const seen = await waitFor(
+        () => eventsSoFar().some((e) => e.kind === "harnessShutdown"),
+        15000,
+      );
+      if (!seen) throw new Error("no session_shutdown event was reported");
+      // The quit variant: closing stdin ends the process; the probe wrote its
+      // events as they happened, so nothing is lost.
+      child.stdin?.end();
+      await waitFor(() => exited, 10000);
+    }
+    // Idle tail: everything an extension does after the driven phase is
+    // reported in idle, never mixed into it. A shutdown scenario has already
+    // ended its process by design.
+    if (!expectedExit) {
+      const tailEnd = performance.now() + idleMs;
+      while (!exited && performance.now() < tailEnd) await sleep(20);
+      // A pi that died during the tail produced a truncated idle phase. That is
+      // reported, never smoothed over: a crash after the first reply would
+      // otherwise leave a normal-looking report.
+      if (exited) exitedDuringMeasurement = true;
+    } else if (!exited) {
+      // new_session did not quit the process the way a closed stdin should.
+      throw new Error(
+        "the shutdown scenario did not exit after stdin was closed",
+      );
+    }
   } finally {
     clearInterval(pinger);
     await stopChild(child);

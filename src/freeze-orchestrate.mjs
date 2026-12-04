@@ -14,6 +14,7 @@ import {
 } from "./freeze.mjs";
 import { extensionRoots, piRoots } from "./freeze-roots.mjs";
 import { measureFreeze } from "./freeze-runner.mjs";
+import { freezeGatePhase } from "./freeze-scenarios.mjs";
 import {
   assessScenario,
   FREEZE_VALIDITY_DEFAULTS,
@@ -59,8 +60,9 @@ import { runSetup } from "./setup.mjs";
 /**
  * @typedef {object} FreezeResult
  * @property {Record<string, { candidate: import("./freeze.mjs").FreezeSummary, vanilla: import("./freeze.mjs").FreezeSummary, runs: { candidate: import("./freeze.mjs").FreezeSummary[], vanilla: import("./freeze.mjs").FreezeSummary[] } }>} scenarios
- * @property {Record<string, { startup: ReturnType<typeof freezeDelta>, idle: ReturnType<typeof freezeDelta> }>} deltas
- *   per phase. The startup delta is what a count gate reads; the idle one is
+ * @property {Record<string, Record<string, ReturnType<typeof freezeDelta>>>} deltas
+ *   per phase. A scenario's gate phase is what its count gate reads (startup for
+ *   fresh/resume, reload/shutdown/timer for the drivers); the idle delta is
  *   reported, because background work that lands there is not a freeze.
  * @property {Record<string, ReturnType<typeof assessScenario>>} validity per
  *   scenario: every run pair's validity signals and whether the scenario can
@@ -112,7 +114,9 @@ export async function runFreeze(o, hooks = {}) {
   /** @type {Record<string, string | null>} */
   const sessions = {};
   for (const scenario of o.scenarios) {
-    if (scenario === "fresh") {
+    if (scenario !== "resume") {
+      // Only resume opens a session; the driver scenarios start fresh and then
+      // drive their phase, so a 200 MiB fixture would slow them for nothing.
       sessions[scenario] = null;
       continue;
     }
@@ -183,6 +187,7 @@ export async function runFreeze(o, hooks = {}) {
             bigFsKb: o.bigFsKb,
             sampleMs: o.sampleMs,
             extraArgs: o.piArgs,
+            scenario,
           });
           const s = summarizeFreeze(r.events, {
             blockMs: o.blockMs,
@@ -233,10 +238,15 @@ export async function runFreeze(o, hooks = {}) {
   /** @type {FreezeResult["deltas"]} */
   const deltas = {};
   for (const [scenario, s] of Object.entries(scenarios)) {
-    deltas[scenario] = {
-      startup: freezeDelta(s.candidate, s.vanilla, "startup"),
-      idle: freezeDelta(s.candidate, s.vanilla, "idle"),
-    };
+    // The scenario's own gate phase first, then the two reporting phases, so a
+    // driver scenario's counts are judged where they happened.
+    const phases = [...new Set([freezeGatePhase(scenario), "startup", "idle"])];
+    deltas[scenario] = Object.fromEntries(
+      phases.map((phase) => [
+        phase,
+        freezeDelta(s.candidate, s.vanilla, phase),
+      ]),
+    );
   }
 
   const meta = {

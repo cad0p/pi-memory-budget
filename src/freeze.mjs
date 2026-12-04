@@ -15,6 +15,8 @@
  * not, and it keeps the JSON honest ("absent" and "0" both mean no event was
  * counted; the base keys are emitted for every summary for readability).
  */
+import { FREEZE_PHASES } from "./freeze-scenarios.mjs";
+
 export const FREEZE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
@@ -50,7 +52,7 @@ const MAX_BLOCK_ITEMS = 50;
  * @typedef {object} CallSite
  * @property {string} owner
  * @property {string} kind
- * @property {"startup" | "idle"} phase
+ * @property {string} phase
  * @property {string | null} callSite
  * @property {number} count
  * @property {number} maxMs
@@ -79,13 +81,14 @@ const MAX_BLOCK_ITEMS = 50;
  * @property {Counts} startup counters in the startup phase
  * @property {Counts} idle counters after the first RPC reply
  * @property {Record<string, Counts>} owners counts per owner over the whole run
- * @property {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} ownersByPhase
- *   per owner and phase: the startup table is what a count gate reads, the
- *   idle one is reported only
+ * @property {Record<string, Record<string, Counts>>} ownersByPhase
+ *   per owner and phase: a scenario's gate reads its own phase (startup for
+ *   fresh/resume, reload/shutdown/timer for the driver scenarios), the idle
+ *   one is reported only
  * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
- * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
- *   byPhase.startup is what the gate reads. qualifiedSpanning counts the
+ * @property {{ byPhase: Record<string, { over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ *   byPhase.<scenario gate phase> is what the gate reads. qualifiedSpanning counts the
  *   extension's own sync calls at or over the gate (a sync subprocess or a
  *   large sync fs call, either of which blocks the main thread for its whole
  *   duration) and qualifiedUnspanned the sampled gaps only CPU can explain;
@@ -150,7 +153,7 @@ function bump(bucket, counter, by = 1) {
 export function summarizeFreeze(events, opts = {}) {
   /** @type {Record<string, Counts>} */
   const owners = {};
-  /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
+  /** @type {Record<string, Record<string, Counts>>} */
   const ownersByPhase = { startup: {}, idle: {} };
   const total = zeroCounts();
   const startup = zeroCounts();
@@ -158,8 +161,8 @@ export function summarizeFreeze(events, opts = {}) {
   /** @type {Map<string, CallSite>} */
   const sites = new Map();
   const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
-  /** @type {{ startup: number, idle: number }} an extension's own sync calls at or over the gate */
-  const syncOverGate = { startup: 0, idle: 0 };
+  /** @type {Record<string, number>} an extension's own sync calls at or over the gate, per phase */
+  const syncOverGate = {};
   /** @type {BlockItem[]} */
   const blocks = [];
   let dropped = 0;
@@ -173,8 +176,11 @@ export function summarizeFreeze(events, opts = {}) {
   let phaseSource = /** @type {"probe" | "none"} */ ("none");
   /** @type {{ startup: Calibration | null, idle: Calibration | null }} */
   const calibration = { startup: null, idle: null };
-  /** @param {FreezeEvent} e @returns {"startup" | "idle"} */
-  const phaseOf = (e) => (e.phase === "idle" ? "idle" : "startup");
+  /** @param {FreezeEvent} e @returns {string} */
+  const phaseOf = (e) =>
+    typeof e.phase === "string" && FREEZE_PHASES.includes(e.phase)
+      ? e.phase
+      : "startup";
   for (const e of events) {
     if (e.kind === "ready") {
       probeReady = true;
@@ -276,15 +282,20 @@ export function summarizeFreeze(events, opts = {}) {
       (e.ms ?? 0) >= gateMs &&
       !NON_EXTENSION_OWNERS.includes(owner)
     )
-      syncOverGate[phase] += 1;
-    const byPhase = ownersByPhase[phase];
+      syncOverGate[phase] = (syncOverGate[phase] ?? 0) + 1;
+    let byPhase = ownersByPhase[phase];
+    if (!byPhase) {
+      byPhase = {};
+      ownersByPhase[phase] = byPhase;
+    }
     let phaseBucket = byPhase[owner];
     if (!phaseBucket) {
       phaseBucket = zeroCounts();
       byPhase[owner] = phaseBucket;
     }
     bump(phaseBucket, which, by);
-    bump(phase === "startup" ? startup : idle, which, by);
+    if (phase === "startup") bump(startup, which, by);
+    else if (phase === "idle") bump(idle, which, by);
     const key = `${owner}\u0000${which}\u0000${phase}\u0000${e.callSite ?? ""}`;
     let site = sites.get(key);
     if (!site) {
@@ -305,7 +316,7 @@ export function summarizeFreeze(events, opts = {}) {
     site.totalMs += e.ms ?? 0;
     site.maxKb = Math.max(site.maxKb, e.kb ?? 0);
   }
-  /** @param {"startup" | "idle"} phase */
+  /** @param {string} phase */
   const bandOf = (phase) => {
     const inPhase = blocks.filter((b) => b.phase === phase);
     const qualified = inPhase.filter((b) => b.ms >= gateMs && b.qualified);
@@ -319,7 +330,7 @@ export function summarizeFreeze(events, opts = {}) {
       // the call and the gap would not look spanned at all. Everything else is
       // the host-dependent class, which the repeat rule and the validity rule
       // exist for.
-      qualifiedSpanning: syncOverGate[phase],
+      qualifiedSpanning: syncOverGate[phase] ?? 0,
       // A gap a SUB-gate call covers belongs here, not in the bucket above and
       // not nowhere: a 40 ms call that covers half of an 80 ms gap spans the
       // gap without being a block itself, and dropping the gap because it
@@ -359,9 +370,16 @@ export function summarizeFreeze(events, opts = {}) {
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
     blocks: {
-      // Per-phase bands: the gate reads startup only, and a scenario-wide
-      // count would let background work decide a build.
-      byPhase: { startup: bandOf("startup"), idle: bandOf("idle") },
+      // Per-phase bands: the gate reads the scenario's own phase, and a
+      // scenario-wide count would let background work decide a build.
+      byPhase: Object.fromEntries(
+        FREEZE_PHASES.filter(
+          (p) =>
+            p === "startup" ||
+            p === "idle" ||
+            blocks.some((b) => b.phase === p),
+        ).map((p) => [p, bandOf(p)]),
+      ),
       gateMs,
       over20: blocks.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
       over75: blocks.filter((b) => b.ms >= BLOCK_GATE_MS).length,
@@ -385,7 +403,7 @@ export function summarizeFreeze(events, opts = {}) {
  * than implied by whatever the summary happened to hold.
  * @param {FreezeSummary} candidate
  * @param {FreezeSummary} vanilla
- * @param {"startup" | "idle" | "total"} phase
+ * @param {string} phase
  * @returns {FreezeDeltaRow[]}
  */
 export function freezeDelta(candidate, vanilla, phase) {
@@ -447,9 +465,12 @@ export function aggregateRuns(runs) {
   for (const name of new Set(use.flatMap((r) => Object.keys(r.owners)))) {
     owners[name] = worstCounts(use.map((r) => r.owners[name] ?? zeroCounts()));
   }
-  /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
-  const ownersByPhase = { startup: {}, idle: {} };
-  for (const phase of /** @type {const} */ (["startup", "idle"])) {
+  /** @type {Record<string, Record<string, Counts>>} */
+  const ownersByPhase = {};
+  for (const phase of new Set(
+    use.flatMap((r) => Object.keys(r.ownersByPhase ?? {})),
+  )) {
+    ownersByPhase[phase] = {};
     for (const name of new Set(
       use.flatMap((r) => Object.keys(r.ownersByPhase?.[phase] ?? {})),
     )) {
@@ -483,10 +504,14 @@ export function aggregateRuns(runs) {
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so
       // these are maxima, not medians (a block seen once still counts).
-      byPhase: {
-        startup: maxBand(use.map((r) => r.blocks.byPhase?.startup)),
-        idle: maxBand(use.map((r) => r.blocks.byPhase?.idle)),
-      },
+      byPhase: Object.fromEntries(
+        [
+          ...new Set(use.flatMap((r) => Object.keys(r.blocks.byPhase ?? {}))),
+        ].map((phase) => [
+          phase,
+          maxBand(use.map((r) => r.blocks.byPhase?.[phase])),
+        ]),
+      ),
       gateMs: use[0].blocks.gateMs ?? BLOCK_GATE_MS,
       over20: Math.max(...use.map((r) => r.blocks.over20)),
       over75: Math.max(...use.map((r) => r.blocks.over75)),

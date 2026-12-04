@@ -1,6 +1,7 @@
 // Markdown and JSON rendering of a freeze run. Counts only; no verdict.
 
 import { FREEZE_COUNTERS, NON_EXTENSION_OWNERS } from "./freeze.mjs";
+import { freezeGatePhase } from "./freeze-scenarios.mjs";
 
 /** @param {number | null | undefined} n @param {number} [d] */
 function fmt(n, d = 0) {
@@ -42,14 +43,24 @@ function countCell(n, vanilla, delta) {
  * @param {import("./freeze.mjs").FreezeDeltaRow[]} rows
  * @param {import("./freeze.mjs").FreezeSummary} candidate
  * @param {import("./freeze.mjs").FreezeSummary} vanilla
- * @param {"startup" | "idle"} phase
+ * @param {string} phase
  */
 function phaseTable(out, title, rows, candidate, vanilla, phase) {
   out.push(title, "");
   // The three base counters always; a step-3/4 counter only when the phase
   // counted one on either side, so a report does not grow ten empty columns.
-  const totalC = candidate[phase];
-  const totalV = vanilla[phase];
+  // A phase total is the sum of its owner buckets: only startup and idle have
+  // a top-level shortcut, and the driver phases must not silently read it.
+  /** @param {import("./freeze.mjs").FreezeSummary} s @returns {Record<string, number>} */
+  const sum = (s) => {
+    /** @type {Record<string, number>} */
+    const out = {};
+    for (const counts of Object.values(s.ownersByPhase[phase] ?? {}))
+      for (const [k, v] of Object.entries(counts)) out[k] = (out[k] ?? 0) + v;
+    return out;
+  };
+  const totalC = sum(candidate);
+  const totalV = sum(vanilla);
   /** @param {Record<string, number> | undefined} c */
   const used = (c) =>
     FREEZE_COUNTERS.filter(
@@ -70,8 +81,8 @@ function phaseTable(out, title, rows, candidate, vanilla, phase) {
     `|---|${columns.map(() => "---:").join("|")}|`,
   );
   for (const row of rows) {
-    const c = candidate.ownersByPhase[phase][row.owner];
-    const v = vanilla.ownersByPhase[phase][row.owner];
+    const c = candidate.ownersByPhase[phase]?.[row.owner];
+    const v = vanilla.ownersByPhase[phase]?.[row.owner];
     out.push(
       `| ${ownerCell(row.owner)} | ${columns
         .map((k) => countCell(c?.[k] ?? 0, v?.[k] ?? 0, row.delta[k] ?? 0))
@@ -225,20 +236,21 @@ export function renderFreezeMarkdown(input) {
     if (!s) continue;
     out.push(`### Scenario: ${scenario}`, "");
     const delta = result.deltas[scenario];
+    const gatePhase = freezeGatePhase(scenario);
     phaseTable(
       out,
-      "Startup phase, candidate / vanilla (delta in parentheses). This is the phase a count gate reads.",
-      delta?.startup ?? [],
+      `Phase ${gatePhase}, candidate / vanilla (delta in parentheses). This is the phase a count gate reads for scenario ${scenario}.`,
+      delta?.[gatePhase] ?? [],
       s.candidate,
       s.vanilla,
-      "startup",
+      gatePhase,
     );
     const idle = s.candidate.idle;
     const idleVanilla = s.vanilla.idle;
     const idleNonZero = FREEZE_COUNTERS.some(
       (k) => (idle[k] ?? 0) > 0 || (idleVanilla[k] ?? 0) > 0,
     );
-    if (idleNonZero) {
+    if (idleNonZero && gatePhase !== "idle") {
       phaseTable(
         out,
         "Idle phase (after the first RPC reply), reported and never gated: background work that lands here is not a freeze.",
@@ -268,31 +280,32 @@ export function renderFreezeMarkdown(input) {
       );
     }
     const worst = Number(meta.runs) > 1 ? " (worst over the runs)" : "";
+    const band = s.candidate.blocks.byPhase[gatePhase];
     out.push(
       "Event-loop blocks" +
         worst +
-        " (startup phase, candidate): " +
-        s.candidate.blocks.byPhase.startup.over20 +
+        ` (${gatePhase} phase, candidate): ` +
+        (band?.over20 ?? 0) +
         " gaps of at least 20 ms, " +
-        s.candidate.blocks.byPhase.startup.overGate +
+        (band?.overGate ?? 0) +
         " at or over " +
         blockGateMs +
         " ms, " +
-        s.candidate.blocks.byPhase.startup.qualified +
+        (band?.qualified ?? 0) +
         " qualified at or over " +
         blockGateMs +
         " ms, worst " +
-        fmt(s.candidate.blocks.byPhase.startup.maxMs, 1) +
+        fmt(band?.maxMs ?? 0, 1) +
         " ms" +
         (s.candidate.blocks.dropped > 0
           ? ` (the probe hit its ${s.candidate.blocks.items.length} block cap and dropped ${s.candidate.blocks.dropped} more: the count above is a floor)`
           : "") +
         ". Vanilla: " +
-        s.vanilla.blocks.byPhase.startup.overGate +
+        (s.vanilla.blocks.byPhase[gatePhase]?.overGate ?? 0) +
         " at or over " +
         blockGateMs +
         " ms, worst " +
-        fmt(s.vanilla.blocks.byPhase.startup.maxMs, 1) +
+        fmt(s.vanilla.blocks.byPhase[gatePhase]?.maxMs ?? 0, 1) +
         " ms.",
       "",
     );
