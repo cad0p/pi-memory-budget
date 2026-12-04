@@ -14,6 +14,7 @@ All notable changes to this project will be documented in this file.
 - Rewind- and compaction-heavy session cases, pi-vs-pi comparison (closes #12) ([#13](https://github.com/cad0p/pi-memory-budget/pull/13))
 - Count sync subprocesses, async subprocesses and large sync fs operations during startup (closes #14)
 - Gate the startup counts with a freeze budget section (closes #16)
+- Enforce the 75 ms block gate only on a run whose validity is measured (closes #18)
 
 ### 🐛 Bug Fixes
 
