@@ -167,6 +167,7 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume,r
   [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
   [--seed <n>] [--shape <default|rewound|compacted>] [--pi <cmd>] [--pi-arg <arg>]
   [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>] [--record]
+  [--profile] [--profile-dir <dir>]
 ```
 
 **With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **scenario's own phase** (see *Scenarios* above), candidate minus vanilla, per owner — background work that lands in `idle` or another phase is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing. The block row is the one whose measured count is not zero for every clean extension: on ubuntu-latest pi blocks its own main thread past the 75 ms gate in every run (158-175 ms measured, unattributed, no sync call behind it), so loading a clean extension moves the candidate-minus-vanilla count by one. `--record` may declare that measured count, which turns the row into a ratchet — a regression adds a whole block on top and fails — while a block a sync call of the extension spans is never recorded and stays deterministic evidence.
@@ -251,7 +252,9 @@ pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --reco
 
 The scripted provider (`src/freeze-provider.js`) is an extension, not a pi-ai import: it registers a custom `pmb` api whose `streamSimple` answers from an in-process FIFO (`PMB_HARNESS_SCRIPT`, one text or tool call per request), so turn/child runs are offline and deterministic. It is loaded before the measured extensions and excluded from the measured roots, so its own registration cancels against vanilla. The `child` scenario needs an extension that owns an `Agent` tool (pi-subagents); vanilla has none, so its child run answers a plain turn and the candidate-minus-vanilla delta is the child cost. A child session reuses the parent process but gets its own session id: the harness closes the `child` phase when a request arrives from a different id, never when the parent's `Agent` tool merely returned.
 
-Not yet (see the approved plan in the vault): CPU-profile attribution of unattributed blocks.
+`--profile` is the attribution tool, not a check: while the startup phase is open the probe runs a V8 `inspector` `Profiler` at 1 ms, stops it when the phase closes, and writes the `.cpuprofile` into `--profile-dir` (default: the fixture dir); `meta.profiles` names the file each run produced. Nothing is counted or gated by it, and no verdict changes. `.github/workflows/profile-startup.yml` collects one on `ubuntu-latest` (label a PR `profile-startup`, or run it from the Actions tab) with the clean fixture. It is deliberately not scheduled: a profile is a diagnostic.
+
+That profile is how vanilla pi's own startup block got attributed: on an idle ubuntu-latest runner the 133–175 ms the gate reports is 174.5 ms of one uninterrupted module-loading turn — 113.1 ms of pi's bundled chunks, 38.8 ms of node ESM compilation, 22.6 ms native (GC, `ModuleWrap`). pi loads its ESM bundle through `require` (`loadESMFromCJS` → `importSyncForRequire`), so 13 chunks are compiled and evaluated before the event loop turns again. Inside pi the cost is the markdown/math stack, the model catalog and its zod schemas, shiki grammar registration, jiti's fs layer and session services — chunk names are content-hashed per build and pi ships no sourcemaps, so a profile is read by function name and chunk, not by source file.
 
 ### Freezing regressions in CI
 
