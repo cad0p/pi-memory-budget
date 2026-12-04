@@ -55,12 +55,15 @@ async function runProbe(body, o = {}) {
   const script = path.join(pkg, "probe-case.mjs");
   fs.writeFileSync(script, body);
   const outFile = path.join(pkg, "events.jsonl");
+  // The same root derivation production uses: on macOS the temp directory is a
+  // symlink (/var -> /private/var) and stack frames carry the real path.
+  const roots = extensionRoots([script]);
   /** @type {Record<string, string | undefined>} */
   const env = {
     ...process.env,
     NODE_OPTIONS: `--import=${probe}`,
     PMB_FREEZE_OUT: outFile,
-    PMB_FREEZE_ROOTS: JSON.stringify([{ id: "fx-probe", root: pkg }]),
+    PMB_FREEZE_ROOTS: JSON.stringify(roots),
     PMB_FREEZE_PI_ROOTS: "[]",
     PMB_FREEZE_BIG_FS_KB: String(o.bigFsKb ?? 256),
     PMB_FREEZE_SAMPLE_MS: String(o.sampleMs ?? 10),
@@ -101,6 +104,17 @@ test("extensionRoot charges an event to the nearest package.json, node_modules i
   );
   const roots = extensionRoots([file]);
   assert.ok(roots.some((r) => r.id === "@me/fx-ext" && r.root === pkg));
+  // Through a symlinked path the stack carries the real one (macOS: /var is a
+  // symlink to /private/var), so the root list must carry the realpath too.
+  const link = path.join(dir, "link-to-ext");
+  fs.symlinkSync(pkg, link, "dir");
+  const linked = extensionRoots([path.join(link, "dist", "index.ts")]);
+  assert.ok(
+    linked.some(
+      (r) => r.id === "@me/fx-ext" && r.root === fs.realpathSync(pkg),
+    ),
+    `symlinked root missing: ${JSON.stringify(linked)}`,
+  );
   // no package.json anywhere: the file's own directory, named after it
   const bare = tempDir("bare");
   fs.writeFileSync(path.join(bare, "loose.js"), "");

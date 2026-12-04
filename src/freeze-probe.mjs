@@ -491,8 +491,17 @@ function positiveNumber(v, d) {
 
 /** @returns {string} */
 function captureStack() {
+  // Raise the frame limit only while the stack is being formatted, then put
+  // pi's own value back: the probe must not change how pi reports its errors.
+  const prev = Error.stackTraceLimit;
   Error.stackTraceLimit = 50;
-  return new Error().stack ?? "";
+  try {
+    const stack = new Error().stack ?? "";
+    Error.stackTraceLimit = prev;
+    return stack;
+  } finally {
+    Error.stackTraceLimit = prev;
+  }
 }
 
 /** @param {string} stack @returns {{ file: string, line: number, col: number }[]} */
