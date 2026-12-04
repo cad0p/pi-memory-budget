@@ -297,7 +297,12 @@ export function renderFreezeMarkdown(input) {
       "",
     );
     const sites = s.candidate.callSites;
-    const owned = sites.filter((x) => !NON_EXTENSION_OWNERS.includes(x.owner));
+    // moduleEvals is reported but never gated: every extension is evaluated
+    // once, and calling that "offending work" would be false.
+    const owned = sites.filter(
+      (x) =>
+        !NON_EXTENSION_OWNERS.includes(x.owner) && x.kind !== "moduleEvals",
+    );
     if (!owned.length) {
       out.push(
         "No sync subprocess, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted for the extension under test in this scenario (pi's own and node's events are listed below for context).",
