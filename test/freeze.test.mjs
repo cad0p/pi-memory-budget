@@ -69,7 +69,9 @@ async function runProbe(body, o = {}) {
     PMB_FREEZE_SAMPLE_MS: String(o.sampleMs ?? 10),
     // C4 compares writes inside the fixture package only; the probe's own
     // events file is written with writeSync, which C4 does not wrap.
-    PMB_FREEZE_C4_ROOTS: JSON.stringify([pkg]),
+    // Both the temp path and its realpath: on macOS /var is a symlink to
+    // /private/var and the file a script writes may carry either form.
+    PMB_FREEZE_C4_ROOTS: JSON.stringify([pkg, fs.realpathSync(pkg)]),
   };
   if (o.armed !== false) env.PMB_FREEZE_TOKEN = "unit-test";
   await new Promise((resolve) => {
