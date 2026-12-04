@@ -451,12 +451,18 @@ function run() {
       const c0 = threadCpuMs();
       spin(iters);
       const spent = threadCpuMs() - c0;
+      // A clock that answers null/non-finite (a node built without per-thread
+      // cpu time still exposes the function) must not double the loop to the
+      // cap: that would burn ~0.2-0.5 s of CPU inside the measured process.
+      if (!Number.isFinite(spent)) return;
       if (
         spent >= CALIBRATION_TARGET_MS ||
         iters >= CALIBRATION_MAX_ITERATIONS
       ) {
-        // A slow box needs fewer iterations for the same CPU, a fast one more;
-        // scale, then clamp so a wild first pass cannot produce a 500 ms loop.
+        // A slow box needs fewer iterations for the same CPU, a fast one more.
+        // The clamp below bounds the iteration count, not the duration: it keeps
+        // a wild first pass from producing a loop in the seconds, which is what
+        // a scaled iteration count would otherwise do at 2^26.
         const scale = spent > 0 ? CALIBRATION_TARGET_MS / spent : 1;
         calibrationIters = Math.max(
           1 << 12,
@@ -561,6 +567,11 @@ function run() {
           overGate: ms >= BLOCK_GATE_MS,
           cpuMs: cpu,
           spanning: span !== null,
+          // The spanning call's own duration, so a caller can tell a call that
+          // IS a block (at or over the gate) from a short call that merely
+          // covered the gap: the first is charged to the call, the second must
+          // leave the gap in the host-dependent class rather than drop it.
+          spanMs: span ? number(span.end - span.start, 2) : null,
           spanKind: span ? span.kind : null,
           spanApi: span ? span.api : null,
           owner: span ? span.owner : "any",

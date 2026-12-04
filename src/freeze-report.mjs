@@ -79,8 +79,11 @@ function num(n, d = 2, unit = "") {
  * able to check.
  * @param {string[]} out
  * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
+ * @param {ReturnType<typeof import("./freeze-budget.mjs").evaluateFreeze> | null} [evaluation]
+ *   the gate's own rows: the paragraph about a scenario's block row must be the
+ *   row's verdict, never a second opinion printed next to it
  */
-function validitySection(out, result) {
+function validitySection(out, result, evaluation) {
   const validity = result.validity;
   if (!validity || !Object.keys(validity).length) return;
   const th = /** @type {Record<string, number> | undefined} */ (
@@ -117,10 +120,20 @@ function validitySection(out, result) {
       );
     }
     out.push("");
+    // The row, not a prediction of it: a clean run on a loaded host has no block
+    // to confirm, so it PASSes while the host is invalid, and a sentence saying
+    // "the block row is INCONCLUSIVE (exit 3)" next to a PASS row would be a
+    // contradiction a reader cannot resolve.
+    const row = evaluation?.checks.find(
+      (c) => c.scenario === scenario && c.counter === "qualifiedBlocks",
+    );
+    const rowStatus = row
+      ? `The block row is ${row.status}${row.status === "PASS" && row.measured === 0 ? " (nothing to confirm)" : ""}${row.status === "INCONCLUSIVE" ? " (exit 3)" : row.status === "FAIL" ? " (exit 1)" : ""}.`
+      : "This run has no block row (report-only).";
     out.push(
       v.decides
-        ? `**${scenario} decides**: ${v.reason}.`
-        : `**${scenario} cannot decide its block count**: ${v.reason}. The block row is INCONCLUSIVE (exit 3); every other counter still gates.`,
+        ? `**${scenario} decides**: ${v.reason}. ${rowStatus} Every other counter gates whatever the host was.`
+        : `**${scenario} cannot decide a block no sync call spans**: ${v.reason}. ${rowStatus} Every other counter still gates, because a subprocess or large fs count does not care how loaded the box was.`,
       "",
     );
   }
@@ -139,7 +152,7 @@ export function renderFreezeMarkdown(input) {
     "",
   );
   out.push(
-    `pi ${String(meta.piVersion)}, ${String(meta.platform)}, scenarios ${/** @type {string[]} */ (meta.scenarios).join(", ")}, ${String(meta.runs)} run(s) per configuration${Number(meta.runs) > 1 ? " (counts are medians, block figures the worst run)" : ""}, idle tail ${String(meta.idleMs)} ms, big-sync-fs threshold ${String(meta.bigFsKb)} KiB.`,
+    `pi ${String(meta.piVersion)}, ${String(meta.platform)}, scenarios ${/** @type {string[]} */ (meta.scenarios).join(", ")}, ${String(meta.runs)} run(s) per configuration${Number(meta.runs) > 1 ? " (counts are the worst run, block figures the worst run, timings medians)" : ""}, idle tail ${String(meta.idleMs)} ms, big-sync-fs threshold ${String(meta.bigFsKb)} KiB.`,
     "",
   );
   out.push(
@@ -180,7 +193,7 @@ export function renderFreezeMarkdown(input) {
         "",
       );
   }
-  validitySection(out, result);
+  validitySection(out, result, evaluation);
   for (const [scenario, s] of Object.entries(result.scenarios)) {
     if (!s) continue;
     out.push(`### Scenario: ${scenario}`, "");
@@ -251,7 +264,11 @@ export function renderFreezeMarkdown(input) {
         blockGateMs +
         " ms, worst " +
         fmt(s.candidate.blocks.byPhase.startup.maxMs, 1) +
-        " ms. Vanilla: " +
+        " ms" +
+        (s.candidate.blocks.dropped > 0
+          ? ` (the probe hit its ${s.candidate.blocks.items.length} block cap and dropped ${s.candidate.blocks.dropped} more: the count above is a floor)`
+          : "") +
+        ". Vanilla: " +
         s.vanilla.blocks.byPhase.startup.overGate +
         " at or over " +
         blockGateMs +

@@ -23,6 +23,8 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {number} [ms] duration for the sync counters, measured gap for a block
  * @property {number | null} [cpuMs] main-thread CPU inside a measured gap
  * @property {boolean} [spanning] a recorded sync call covered at least half the gap
+ * @property {number | null} [spanMs] that call's own duration: a call under the
+ *   gate spans a gap without being a block itself
  * @property {boolean} [qualified] the block would count under the 75 ms gate rule
  * @property {boolean} [overGate] the gap is over the 75 ms gate
  * @property {number} [kb]

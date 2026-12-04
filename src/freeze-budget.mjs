@@ -289,6 +289,16 @@ export function resolveFreezeConfig(raw, opts) {
         throw new UsageError(
           `freeze.waivers: "${key}" names counter "${counter}" (known: ${FREEZE_GATE_COUNTERS.join(", ")})`,
         );
+      // Same rule as freeze.expect, or a waiver of the block row would be
+      // accepted under the extension's id and then never match a check.
+      if (counter === "qualifiedBlocks" && ext !== ANY_OWNER)
+        throw new UsageError(
+          `freeze.waivers: "${key}": blocks are a scenario-level counter, key it as ${ANY_OWNER}.${scenario}.qualifiedBlocks`,
+        );
+      if (counter !== "qualifiedBlocks" && ext === ANY_OWNER)
+        throw new UsageError(
+          `freeze.waivers: "${key}": per-owner counters cannot be keyed under "${ANY_OWNER}"; name the extension id`,
+        );
       const reason =
         typeof value === "string"
           ? value
@@ -366,7 +376,7 @@ export function measureStartup(result, scenario, thresholds, repeat = 2) {
  * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
  * @param {string} scenario
  * @param {number} repeat
- * @returns {{ spanning: number, unspanned: number, confirmed: number, unconfirmed: number, validRuns: number, runs: number, decides: boolean, reason: string, unavailable: string[] }}
+ * @returns {{ spanning: number, unspanned: number, confirmed: number, unconfirmed: number, candidateUnspanned: number, vanillaUnspanned: number, validRuns: number, runs: number, decides: boolean, reason: string, unavailable: string[] }}
  */
 export function confirmedBlocks(result, scenario, repeat) {
   const s = result.scenarios[scenario];
@@ -380,6 +390,8 @@ export function confirmedBlocks(result, scenario, repeat) {
       unspanned: 0,
       confirmed: 0,
       unconfirmed: 0,
+      candidateUnspanned: 0,
+      vanillaUnspanned: 0,
       validRuns: 0,
       runs: n,
       decides: false,
@@ -394,6 +406,8 @@ export function confirmedBlocks(result, scenario, repeat) {
   /** @type {number[]} */
   const unspan = [];
   let seenUnspanned = 0;
+  let candidateUnspanned = 0;
+  let vanillaUnspanned = 0;
   for (const rv of validity.runs) {
     const i = rv.run - 1;
     const c = candRuns[i]?.blocks?.byPhase?.startup;
@@ -402,6 +416,14 @@ export function confirmedBlocks(result, scenario, repeat) {
       spanning,
       Math.max(0, (c?.qualifiedSpanning ?? 0) - (v?.qualifiedSpanning ?? 0)),
     );
+    // What each side saw, before the subtraction: with candidate 1 and vanilla
+    // 1 the delta is 0 and the row would otherwise show a bare 0 as if nothing
+    // had blocked anywhere.
+    candidateUnspanned = Math.max(
+      candidateUnspanned,
+      c?.qualifiedUnspanned ?? 0,
+    );
+    vanillaUnspanned = Math.max(vanillaUnspanned, v?.qualifiedUnspanned ?? 0);
     const unspanned = Math.max(
       0,
       (c?.qualifiedUnspanned ?? 0) - (v?.qualifiedUnspanned ?? 0),
@@ -420,6 +442,8 @@ export function confirmedBlocks(result, scenario, repeat) {
     unspanned,
     confirmed: spanning + unspanned,
     unconfirmed: seenUnspanned,
+    candidateUnspanned,
+    vanillaUnspanned,
     validRuns: validity.validRuns,
     runs: n,
     decides: validity.decides,
@@ -475,10 +499,16 @@ function blockNote(b, repeat) {
     b.validRuns < Math.max(1, repeat)
       ? ` (need ${Math.max(1, repeat)} valid runs to confirm a block no sync call spans)`
       : "";
+  // The count is the worst run, valid or not: saying "the worst valid run"
+  // claimed a measurement that may not exist.
+  const cancelled =
+    b.candidateUnspanned > 0 && b.vanillaUnspanned > 0
+      ? `; the candidate itself counted ${b.candidateUnspanned} and vanilla ${b.vanillaUnspanned}, so the delta is ${b.unconfirmed}`
+      : "";
   const unavailable = b.unavailable.length
     ? ` (unavailable signals: ${b.unavailable.join(", ")})`
     : "";
-  return `${b.reason}${need}: the host was not quiet enough for a block count to decide this build${seen}${unavailable}`;
+  return `${b.reason}${need}: the host was not quiet enough for a block count to decide this build${seen}${cancelled}${unavailable}`;
 }
 /**
  * The gate. Reads the startup phase only: background work that lands in idle
@@ -494,8 +524,9 @@ export function evaluateFreeze(result, config) {
       ownersOf(result)
         .map((o) => o.id)
         // an extension whose package.json name collides with a reserved owner id
-        // would otherwise be charged with (or credited for) pi's own work
-        .filter((id) => !NON_EXTENSION_OWNERS.includes(id)),
+        // would otherwise be charged with (or credited for) pi's own work;
+        // freeze-roots refuses to start such a run, and this is the second line
+        .filter((id) => !NON_EXTENSION_OWNERS.includes(id) && id !== ANY_OWNER),
     ),
   ].sort();
   /** @type {GateCheck[]} */
@@ -531,7 +562,9 @@ export function evaluateFreeze(result, config) {
     const closed =
       result.scenarios[scenario].candidate.phaseSource === "probe" &&
       result.scenarios[scenario].vanilla.phaseSource === "probe";
-    const owners = [...extensionOwners, ANY_OWNER];
+    // A set: an extension whose id is "any" would otherwise take over the
+    // scenario-level block row, and its own counters would never be checked.
+    const owners = [...new Set([...extensionOwners, ANY_OWNER])];
     for (const owner of owners) {
       const counters =
         owner === ANY_OWNER
@@ -609,6 +642,21 @@ export function evaluateFreeze(result, config) {
               ),
             }
           : judge(value, expected, source);
+        // A zero delta on a host that could not decide is not evidence of
+        // nothing: both sides counted blocks and the subtraction cancelled.
+        // Saying so is the difference between "we decided it is clean" and
+        // "this run had nothing to subtract".
+        if (
+          blockRow &&
+          judged.status === "PASS" &&
+          value === 0 &&
+          blockRow.candidateUnspanned > 0
+        ) {
+          const cancelledNote = `nothing confirmed (the candidate counted ${blockRow.candidateUnspanned} unspanned block(s) and vanilla ${blockRow.vanillaUnspanned}, so the delta is 0; ${blockRow.decides ? "the host was quiet enough to decide" : blockRow.reason})`;
+          judged.note = judged.note
+            ? `${judged.note}; ${cancelledNote}`
+            : cancelledNote;
+        }
         const check = /** @type {GateCheck} */ ({
           id,
           owner,
@@ -694,6 +742,13 @@ export function recordFreeze(file, raw, result, config) {
       // 0 is recorded too: a stale maximum that nobody lowers is a gate that
       // silently keeps allowing the old count after the fix landed.
       const id = `${owner}.${scenario}.${counter}`;
+      // A budget is a count of events, and a fractional count is not one a run
+      // can measure: writing one produces a config this tool then refuses to
+      // load, which is the worst possible onboarding experience.
+      if (!Number.isInteger(value))
+        throw new UsageError(
+          `--record refused: ${id} measured ${value}, which is not an integer; a count is a whole number of events`,
+        );
       if (Object.hasOwn(FREEZE_DEFAULT_LIMITS, counter)) {
         if (value === 0) return;
         skipped.push({

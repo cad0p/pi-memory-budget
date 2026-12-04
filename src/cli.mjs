@@ -114,6 +114,11 @@ export async function main(argv) {
       const gate = o.freeze
         ? resolveFreezeConfig(o.freeze, { scenarios: a.scenarios })
         : null;
+      // An explicit --scenarios narrows what is RUN and therefore what is
+      // judged: evaluating a scenario the command line excluded would emit an
+      // INCONCLUSIVE row for it and exit 3, every time, for a config that
+      // declares more than this job runs.
+      if (gate && a.scenariosGiven) gate.scenarios = [...a.scenarios];
       const blockMs =
         gate?.thresholds.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
       const repeat = gate?.repeat ?? FREEZE_DEFAULT_REPEAT;
@@ -122,6 +127,10 @@ export async function main(argv) {
         a.bigFsKb ??
         gate?.thresholds.bigSyncFsKb ??
         FREEZE_DEFAULT_THRESHOLDS.bigSyncFsKb;
+      if (o.runs < repeat)
+        log(
+          `warning: ${o.runs} run(s) but freeze.repeat is ${repeat}: a block no sync call spans can never be confirmed and will answer INCONCLUSIVE (exit 3). Raise --runs to ${repeat}.`,
+        );
       const result = await runFreeze(
         {
           extensions: o.extensions,

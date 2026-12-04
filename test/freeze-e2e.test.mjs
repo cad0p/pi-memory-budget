@@ -501,13 +501,16 @@ test(
       assert.equal(r.status, 3, r.md);
       assert.match(String(row.note), /quiet enough/);
     } else {
+      // PASS means nothing was confirmed, in either direction: a single
+      // sighting in a quiet run is exactly the hiccup freeze.repeat absorbs,
+      // so asserting "no run was valid" here would contradict the repeat rule.
       assert.equal(row.status, "PASS", r.md);
       assert.equal(row.measured, 0, r.md);
       assert.equal(r.status, 0, r.md);
-      assert.equal(
-        v.runs.some((/** @type {any} */ run) => run.valid),
-        false,
-        "a PASS with a block seen would mean the rule let it through",
+      assert.match(
+        r.md,
+        /The block row is PASS \(nothing to confirm\)/,
+        `the report must say which row it is reporting, not a second opinion:\n${r.md}`,
       );
     }
   },

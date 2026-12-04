@@ -198,7 +198,7 @@ So the block gate enforces only on a run that measures its own validity. Three s
 | Signal | What it measures | Why it decides |
 |---|---|---|
 | `calibration` | the probe times a fixed amount of CPU work (sized by CPU time, never wall time) at the start and after the first RPC reply; a ratio of wall to CPU over the limit is the host keeping the main thread off a core | an extension cannot inflate or deflate it |
-| `vanillaBlocks` | vanilla pi's own qualified blocks in the same job, with no extension loaded | the same measurement, on the same code, one process earlier: a block there is the host |
+| `vanillaBlocks` | the **spread** of vanilla pi's own qualified blocks across the job's runs, with no extension loaded | the same measurement, on the same code, one process earlier. A quiet host gives the same count every run; a loaded one gives an erratic count. Deliberately **not** an absolute maximum: on ubuntu-latest vanilla counts one >=75 ms startup block in every single run while the host is idle (load 0.16-0.55, pressure 0-4.8 %), so a "vanilla counted 0" rule would make every CI run INCONCLUSIVE and the gate would never enforce anything |
 | `cpuPressure`, `load`, `steal` | `/proc/pressure/cpu` some/full avg10, `/proc/loadavg` per core and the hypervisor's share of busy CPU during the run | the machine, not the code |
 
 A run is **valid** when every signal the platform offers is under its limit; a signal the platform does not offer (no `/proc/pressure` on macOS) is *unavailable*, never assumed quiet. Then:
@@ -221,12 +221,14 @@ The thresholds are numbers with runs behind them, not taste:
 }
 ```
 
-They were read off two data sets, and the tightest values that keep every quiet run VALID while pushing every loaded run to INCONCLUSIVE were chosen:
+They were read off two measured data sets: the limits the data supports, not the tightest numbers that could be typed in.
 
-| Where | Load per core | cpu pressure some / full | Calibration wall/cpu | Verdict |
-|---|---:|---:|---:|---|
-| ubuntu-latest CI, clean fixture, 6 runs | 0.21-0.62 | 2.4-7.9 / 0.0 | 1.02-1.29 | VALID |
-| this box, load 20-70, clean fixture | 2.0-6.1 | 40.9-79.9 / 0.0-41.3 | 1.6-6.2 | INVALID |
+| Where | Runs | Load per core | cpu pressure some / full | Calibration wall/cpu | steal | Vanilla qualified blocks | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| ubuntu-latest CI (4 vCPU), clean and busy fixtures | 24 | 0.16-0.55 | 0.0-4.8 / 0.0 | 1.00-1.23 | 0.0 | 1 in every run (spread 0) | VALID |
+| 10-core box at load 20-70 | 12 | 2.0-6.1 | 40.9-79.9 / 0.0-41.3 | 1.6-6.2 | 0.0 | 0-4 (spread up to 4) | INVALID |
+
+That contrast is why the vanilla signal reads a spread rather than an absolute maximum: on the CI runner pi blocks its own main thread past the 75 ms gate during startup in *every* run, on an idle host, while the box's own count is erratic. `calibrationRatio` is likewise not the "tightest" of the three host signals — 3 sits above the CI maximum of 1.23 and below the box's 6.2, but what pushes the box's runs to INVALID is load and pressure, the signals that actually separate the two hosts.
 
 The table is reproducible: `.github/workflows/freeze-validity.yml` (manual dispatch) runs the freeze command repeatedly and prints exactly these rows with `tools/validity-table.mjs`. `freeze.validity` overrides any threshold where a host is known to be noisier or quieter; a missing seam stays unavailable whatever the number.
 

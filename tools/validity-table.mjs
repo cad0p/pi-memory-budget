@@ -41,9 +41,29 @@ if (!files.length) {
 }
 
 const header = [
-  "| Report | Scenario | Run | Calibration wall/cpu | Vanilla blocks | cpu some/full % | load per core | steal % | Verdict |",
-  "|---|---|---:|---:|---:|---:|---:|---:|---|",
+  "| Report | Scenario | Run | Calibration wall/cpu | Vanilla blocks | Vanilla worst block ms | Vanilla block owner | cpu some/full % | load per core | steal % | Verdict |",
+  "|---|---|---:|---:|---:|---:|---|---:|---:|---:|---|",
 ];
+/**
+ * Vanilla's own worst startup block in one run: what pi blocks on with no
+ * extension loaded, which is the number an absolute "vanilla blocks: 0"
+ * validity rule would have been built on.
+ * @param {any} json @param {string} scenario @param {number} run 1-based
+ */
+function vanillaWorstBlock(json, scenario, run) {
+  const items =
+    json.scenarios?.[scenario]?.runs?.vanilla?.[run - 1]?.blocks?.items;
+  if (!Array.isArray(items) || items.length === 0)
+    return { ms: "n/a", owner: "n/a" };
+  const worst = items
+    .filter((/** @type {any} */ b) => b.phase === "startup")
+    .sort((/** @type {any} */ a, /** @type {any} */ b) => b.ms - a.ms)[0];
+  if (!worst) return { ms: "n/a", owner: "n/a" };
+  return {
+    ms: worst.ms.toFixed(1),
+    owner: `${worst.owner ?? "any"}${worst.callSite ? ` @ \`${worst.callSite}\`` : ""}`,
+  };
+}
 const lines = [];
 for (const file of files) {
   const json = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -61,8 +81,9 @@ for (const file of files) {
     const failed = r.signals
       .filter((/** @type {any} */ s) => s.ok === false)
       .map((/** @type {any} */ s) => s.id);
+    const vw = vanillaWorstBlock(json, r.scenario, r.run);
     lines.push(
-      `| ${name} | ${r.scenario} | ${r.run} | ${typeof cal === "number" ? cal.toFixed(2) : "n/a"} | ${van} | ${typeof some === "number" ? some.toFixed(1) : "n/a"} / ${fullValue} | ${typeof load === "number" ? load.toFixed(2) : "n/a"} | ${typeof steal === "number" ? (steal * 100).toFixed(1) : "n/a"} | ${r.valid ? "VALID" : `INVALID (${failed.join(", ") || "no signal"})`} |`,
+      `| ${name} | ${r.scenario} | ${r.run} | ${typeof cal === "number" ? cal.toFixed(2) : "n/a"} | ${van} | ${vw.ms} | ${vw.owner} | ${typeof some === "number" ? some.toFixed(1) : "n/a"} / ${fullValue} | ${typeof load === "number" ? load.toFixed(2) : "n/a"} | ${typeof steal === "number" ? (steal * 100).toFixed(1) : "n/a"} | ${r.valid ? "VALID" : `INVALID (${failed.join(", ") || "no signal"})`} |`,
     );
   }
 }

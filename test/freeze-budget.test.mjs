@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { UsageError } from "../src/args.mjs";
-import { freezeDelta, medianSummary, summarizeFreeze } from "../src/freeze.mjs";
+import { aggregateRuns, freezeDelta, summarizeFreeze } from "../src/freeze.mjs";
 import {
   ANY_OWNER,
   evaluateFreeze,
@@ -16,6 +16,8 @@ import {
   recordFreeze,
   resolveFreezeConfig,
 } from "../src/freeze-budget.mjs";
+import { renderFreezeMarkdown } from "../src/freeze-report.mjs";
+import { extensionRoots } from "../src/freeze-roots.mjs";
 import {
   assessScenario,
   FREEZE_VALIDITY_DEFAULTS,
@@ -157,7 +159,7 @@ function vanillaEvents(o = {}) {
  * vanilla with none, and deltas computed the way the orchestrator does it.
  * \`runs\` builds one run pair per entry, for the confirm-by-repeat rule.
  * @param {Partial<{ syncSpawn: number, asyncSpawn: number, bigSyncFs: number }>} c
- * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number }} [o]
+ * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number | number[] }} [o]
  */
 function resultOf(c, o = {}) {
   const blockMs = o.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
@@ -184,14 +186,20 @@ function resultOf(c, o = {}) {
     ),
   );
   /** @type {import("../src/freeze.mjs").FreezeSummary[]} */
-  const vanRuns = specs.map(() =>
-    summarizeFreeze(vanillaEvents({ blocks: o.vanillaBlocks ?? 0 }), {
-      blockMs,
-      pressure: QUIET,
-    }),
+  const vanRuns = specs.map((_spec, i) =>
+    summarizeFreeze(
+      vanillaEvents({
+        // A number for every run, or one entry per run: the vanilla signal
+        // reads the SPREAD of these counts, so a test needs both shapes.
+        blocks: Array.isArray(o.vanillaBlocks)
+          ? (o.vanillaBlocks[i] ?? 0)
+          : (o.vanillaBlocks ?? 0),
+      }),
+      { blockMs, pressure: QUIET },
+    ),
   );
-  const cand = medianSummary(candRuns);
-  const van = medianSummary(vanRuns);
+  const cand = aggregateRuns(candRuns);
+  const van = aggregateRuns(vanRuns);
   if (o.unclosed) {
     // a probe that never saw the reply: everything stays in startup and the
     // report says so (phaseSource none), so nothing in that scenario gates
@@ -223,6 +231,16 @@ function resultOf(c, o = {}) {
       owners: o.owners ?? [{ id: "fx", root: "/ext" }],
       repeat: o.repeat ?? 2,
       validityThresholds: FREEZE_VALIDITY_DEFAULTS,
+      // The fields the markdown report prints: a result without them is not a
+      // result the report can render at all.
+      scenarios: ["fresh"],
+      piVersion: "test",
+      platform: "linux-test",
+      runs: specs.length,
+      idleMs: 2000,
+      bigFsKb: 256,
+      sampleMs: 10,
+      blockGateMs: blockMs,
     },
   };
 }
@@ -566,6 +584,135 @@ test("gate: a large sync fs call over the gate fails the block row on a loaded h
   assert.equal(underRow?.status, "PASS", "nothing seen is nothing to confirm");
 });
 
+test('gate: an extension id that collides with "any" is refused, never credited to the block row', () => {
+  // freeze-roots refuses the run outright (UsageError); if such a root ever
+  // reaches the evaluator anyway, the row ids must stay unambiguous and the
+  // extension must still get its own per-owner checks.
+  const r = resultOf(
+    { syncSpawn: 1 },
+    { owners: [{ id: "any", root: "/tmp/any" }] },
+  );
+  const ev = evaluateFreeze(r, cfg({}));
+  const ids = ev.checks.map((c) => c.id);
+  assert.equal(
+    new Set(ids).size,
+    ids.length,
+    `row ids must be unique: ${JSON.stringify(ids)}`,
+  );
+  assert.equal(
+    ids.filter((id) => id === `${ANY_OWNER}.fresh.qualifiedBlocks`).length,
+    1,
+    "one block row",
+  );
+  assert.deepEqual(
+    ev.checks
+      .filter((c) => c.owner === ANY_OWNER)
+      .map((c) => c.counter)
+      .sort(),
+    ["qualifiedBlocks"],
+    "the reserved owner keeps only the scenario-level counter",
+  );
+  // A real extension whose package.json says "any": freeze-roots must refuse
+  // it rather than let its counts vanish into the scenario-level owner.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-reserved-"));
+  try {
+    fs.writeFileSync(path.join(dir, "package.json"), `{"name":"any"}\n`);
+    fs.writeFileSync(path.join(dir, "index.ts"), "export default () => {}\n");
+    assert.throws(
+      () => extensionRoots([path.join(dir, "index.ts")]),
+      /reserves for its own owners/,
+      "a reserved package name is a validation error, not a silent PASS",
+    );
+    fs.writeFileSync(path.join(dir, "package.json"), `{"name":"fx-ok"}\n`);
+    assert.deepEqual(
+      extensionRoots([path.join(dir, "index.ts")]).map((x) => x.id),
+      ["fx-ok"],
+      "a normal id passes",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gate: a waiver of the block row must be keyed under any, and any cannot waive a per-owner counter", () => {
+  assert.throws(
+    () =>
+      resolveFreezeConfig(
+        { waivers: { "fx.fresh.qualifiedBlocks": "too noisy here" } },
+        { scenarios: ["fresh"] },
+      ),
+    /key it as any\.fresh\.qualifiedBlocks/,
+  );
+  assert.throws(
+    () =>
+      resolveFreezeConfig(
+        { waivers: { "any.fresh.syncSpawn": "not the extension's call" } },
+        { scenarios: ["fresh"] },
+      ),
+    /cannot be keyed under "any"/,
+  );
+  const ok = resolveFreezeConfig(
+    { waivers: { "any.fresh.qualifiedBlocks": "the runner is shared" } },
+    { scenarios: ["fresh"] },
+  );
+  assert.equal(ok.waivers["any.fresh.qualifiedBlocks"], "the runner is shared");
+});
+
+test("--record refuses a fractional count instead of writing a config it cannot load", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-record-frac-"));
+  try {
+    const file = path.join(dir, "budget.json");
+    const raw = {
+      extensions: ["ext/index.ts"],
+      freeze: { scenarios: ["fresh"] },
+    };
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+    const r = resultOf({ asyncSpawn: 1 });
+    // The summary is the worst run, so a fractional count can only come from a
+    // caller that built one by hand — which is exactly what this guards.
+    r.scenarios.fresh.candidate.ownersByPhase.startup.fx.asyncSpawn = 0.5;
+    r.deltas.fresh.startup[0].delta.asyncSpawn = 0.5;
+    assert.throws(
+      () => recordFreeze(file, raw, r, cfg(raw.freeze)),
+      /not an integer/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("report: the Validity prose reports the row's own verdict, never a second opinion", () => {
+  /** @param {any} r @param {any} g */
+  const md = (r, g) =>
+    renderFreezeMarkdown({
+      result: r,
+      gate: g,
+      evaluation: evaluateFreeze(r, g),
+    });
+  // Clean extension on a loaded host: nothing was seen, so the row PASSes even
+  // though the host could not have decided a block. The prose must say that and
+  // must not claim an INCONCLUSIVE row the Gate table does not show.
+  const clean = md(resultOf({}, { pressure: LOADED }), cfg({}));
+  assert.match(clean, /The block row is PASS \(nothing to confirm\)/);
+  assert.doesNotMatch(clean, /The block row is INCONCLUSIVE/);
+  // A block seen but unconfirmable: INCONCLUSIVE, exit 3, prose agrees.
+  const noisy = md(
+    resultOf({}, { runs: [{ blocks: 1 }], pressure: LOADED }),
+    cfg({}),
+  );
+  assert.match(noisy, /The block row is INCONCLUSIVE \(exit 3\)/);
+  assert.match(noisy, /## Freeze check: INCONCLUSIVE/);
+  // Both sides counted a block, so the delta is 0: a PASS that says why.
+  const cancelled = md(
+    resultOf({}, { runs: [{ blocks: 1 }, { blocks: 1 }], vanillaBlocks: 1 }),
+    cfg({}),
+  );
+  assert.match(
+    cancelled,
+    /the candidate counted 1 unspanned block\(s\) and vanilla 1/,
+  );
+});
+
 test("validity: the rule table — each signal alone can invalidate a run, an unavailable one cannot", () => {
   /** @type {[string, Record<string, unknown>, boolean, string[]][]} */
   const cases = [
@@ -577,8 +724,18 @@ test("validity: the rule table — each signal alone can invalidate a run, an un
       ["calibration"],
     ],
     [
-      "vanilla counted a block",
+      // The CI shape: pi's own startup blocks on a 4-vCPU runner, the same
+      // count every run. That is a property of pi on that host, not a loaded
+      // machine, so it must not invalidate the run (measured: 1 in all 24 CI
+      // runs). The signal reads the spread, not the count.
+      "vanilla counted the same block in every run",
       { runs: [{}, {}], vanillaBlocks: 1 },
+      true,
+      [],
+    ],
+    [
+      "vanilla's own block count moved between runs",
+      { runs: [{}, {}], vanillaBlocks: [0, 1] },
       false,
       ["vanillaBlocks"],
     ],

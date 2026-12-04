@@ -10,9 +10,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFreezeArgs, UsageError } from "../src/args.mjs";
 import {
+  aggregateRuns,
   BLOCK_GATE_MS,
   freezeDelta,
-  medianSummary,
   summarizeFreeze,
 } from "../src/freeze.mjs";
 import {
@@ -434,6 +434,69 @@ test("a sync call over the gate is a block only when it is the extension's own",
   );
 });
 
+test("a gap a SUB-gate sync call covers stays in the host-dependent class", () => {
+  // The probe marks a gap "spanning" when a recorded sync call covers at least
+  // half of it, whatever the call's own duration. A 40 ms call covering an
+  // 80 ms gap spans it without being a block itself: dropping the gap because
+  // it looked spanned would let a real 80 ms freeze through as a PASS.
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 40 },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "block",
+      ms: 80,
+      cpuMs: 38,
+      qualified: true,
+      spanning: true,
+      spanMs: 40,
+      owner: "fx",
+      ownerFrom: "spanning-sync",
+    },
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(
+    s.blocks.byPhase.startup.overGate,
+    1,
+    "the gap is over the gate",
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedSpanning,
+    0,
+    "the call is under the gate: it cannot be charged as a block of its own",
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedUnspanned,
+    1,
+    "and the gap it covered is counted, not dropped",
+  );
+  // A call at or over the gate explains its gap, so the gap is not counted twice.
+  const over = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 400 },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "block",
+      ms: 410,
+      cpuMs: 3,
+      qualified: true,
+      spanning: true,
+      spanMs: 400,
+      owner: "fx",
+      ownerFrom: "spanning-sync",
+    },
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(over.blocks.byPhase.startup.qualifiedSpanning, 1);
+  assert.equal(
+    over.blocks.byPhase.startup.qualifiedUnspanned,
+    0,
+    "one block, counted once",
+  );
+});
+
 test("freezeDelta subtracts vanilla and lists extension owners before pi-core", () => {
   const cand = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
@@ -459,7 +522,7 @@ test("freezeDelta subtracts vanilla and lists extension owners before pi-core", 
   });
 });
 
-test("medianSummary: one run passes through, several prefer a probed run", () => {
+test("aggregateRuns: one run passes through, counts are the worst run, timings a median", () => {
   const a = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
     { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
@@ -473,10 +536,10 @@ test("medianSummary: one run passes through, several prefer a probed run", () =>
       owner: "fx",
     },
   ]);
+  // The same extension, one run later, with no subprocess: a first-run cache
+  // miss is the ordinary reason two runs disagree.
   const b = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
-    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
-    { t: 2, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
     {
       t: 3,
       phase: "startup",
@@ -487,9 +550,15 @@ test("medianSummary: one run passes through, several prefer a probed run", () =>
       owner: "fx",
     },
   ]);
-  assert.equal(medianSummary([a]), a);
-  const m = medianSummary([a, b]);
-  assert.equal(m.owners.fx?.syncSpawn, 1.5);
+  assert.equal(aggregateRuns([a]), a);
+  const m = aggregateRuns([a, b]);
+  // A count is what a run measured, never a mean: 0 and 1 runs of a subprocess
+  // mean the extension can start it, and "0.5" is not a count (it is not even a
+  // legal budget value, so --record would write a config the tool refuses).
+  assert.equal(m.owners.fx?.syncSpawn, 1);
+  assert.equal(m.startup.syncSpawn, 1);
+  assert.equal(m.total.syncSpawn, 1);
+  assert.ok(Number.isInteger(m.owners.fx.syncSpawn));
   assert.equal(m.blocks.over75, 1);
 });
 

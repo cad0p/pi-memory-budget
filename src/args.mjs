@@ -50,12 +50,13 @@ the process tree). Platforms without /proc/<pid>/smaps (macOS) cannot compute it
 there the checks are REPORT-ONLY and the exit code is 0 unless the run itself failed
 (2). Pass/fail comes from the Linux run.
 
-freeze options (report-only in this step, no gate, no nonzero exit for counts):
+freeze options (a "freeze" section in --config turns the counts into a gate):
   --extension <path>           extension under test (repeatable, passed to pi as -e)
   --config <budget.json>       extensions, cwd, env, setup hooks, pi, session size
   --cwd <dir>                  working directory of pi (default: current directory)
   --scenarios <list>           comma-separated subset of fresh,resume (default both)
-  --runs <n>                   runs per configuration (default 1; counts are deterministic)
+  --runs <n>                   runs per configuration (default 2: a block no sync call
+                               spans must be seen in freeze.repeat valid runs to fail a build)
   --idle-ms <ms>               idle tail after the first RPC reply (default 2000)
   --session-mb <n>             size of the resumed session fixture in MiB (default 200)
   --big-fs-kb <n>              synchronous fs size threshold in KiB (default 256)
@@ -72,8 +73,12 @@ freeze counts, per owner and per phase: sync subprocesses on the main thread
 (spawnSync/execSync/execFileSync), async subprocesses started, and synchronous
 fs reads/writes at or above --big-fs-kb. It also samples the event loop: gaps at
 or over the block gate (freeze.thresholds.blockMs, default 75) qualified by
-main-thread CPU or a spanning sync call are counted for the gate, and gaps of
-20 ms up to just under the gate are advisory and never gate.
+main-thread CPU or by a sync call the extension itself made are counted, and gaps
+of 20 ms up to just under the gate are advisory and never gate. A block count is
+the one counter that depends on the host, so it decides only on runs whose own
+validity signals (calibration, vanilla's own block count, cpu pressure, load,
+steal) say the host was quiet: otherwise the row is INCONCLUSIVE (exit 3), never
+a PASS invented from noise and never a FAIL from a loaded machine.
 
 With a "freeze" section in --config the run gates the startup phase, candidate
 minus vanilla, per owner, and exits 1 when a count exceeds its maximum: 0 pass

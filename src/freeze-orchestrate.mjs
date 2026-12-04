@@ -5,10 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureFixture } from "./fixture.mjs";
 import {
+  aggregateRuns,
   BLOCK_ADVISORY_MS,
   BLOCK_GATE_MS,
   freezeDelta,
-  medianSummary,
   summarizeFreeze,
 } from "./freeze.mjs";
 import { extensionRoots, piRoots } from "./freeze-roots.mjs";
@@ -190,8 +190,8 @@ export async function runFreeze(o, hooks = {}) {
         }
       }
       scenarios[scenario] = {
-        candidate: medianSummary(collected.candidate),
-        vanilla: medianSummary(collected.vanilla),
+        candidate: aggregateRuns(collected.candidate),
+        vanilla: aggregateRuns(collected.vanilla),
         runs: collected,
       };
       validity[scenario] = assessScenario(

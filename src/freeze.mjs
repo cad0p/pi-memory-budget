@@ -40,6 +40,9 @@ const MAX_BLOCK_ITEMS = 50;
  * @typedef {object} BlockItem
  * @property {number} ms
  * @property {number | null} cpuMs
+ * @property {number | null} spanMs duration of the sync call the probe saw
+ *   covering this gap, null when no call covered it: a call under the gate
+ *   spans a gap without being a block itself, and the two are counted apart
  * @property {string} owner
  * @property {string} [ownerFrom]
  * @property {string | null} callSite
@@ -177,6 +180,7 @@ export function summarizeFreeze(events, opts = {}) {
       blocks.push({
         ms,
         cpuMs: typeof e.cpuMs === "number" ? e.cpuMs : null,
+        spanMs: typeof e.spanMs === "number" ? e.spanMs : null,
         owner: e.owner ?? "any",
         ownerFrom: e.ownerFrom,
         callSite: e.callSite ?? null,
@@ -261,11 +265,24 @@ export function summarizeFreeze(events, opts = {}) {
       // Two classes, two rules. A sync call over the gate is deterministic
       // evidence: it is counted from the call itself (its duration), not from
       // the sampled gap, because on a descheduled host the gap is longer than
-      // the call and the gap would not look spanned at all. A block with no
-      // sync call behind it is only cpu time, which is the class the repeat
-      // rule and the validity rule exist for.
+      // the call and the gap would not look spanned at all. Everything else is
+      // the host-dependent class, which the repeat rule and the validity rule
+      // exist for.
       qualifiedSpanning: syncOverGate[phase],
-      qualifiedUnspanned: qualified.filter((b) => !b.spanning).length,
+      // A gap a SUB-gate call covers belongs here, not in the bucket above and
+      // not nowhere: a 40 ms call that covers half of an 80 ms gap spans the
+      // gap without being a block itself, and dropping the gap because it
+      // looked "spanned" would let a real 80 ms freeze through as a PASS. Only
+      // a gap an extension-owned call at or over the gate explains is charged
+      // to that call's count instead.
+      qualifiedUnspanned: qualified.filter(
+        (b) =>
+          !(
+            b.spanning &&
+            (b.spanMs ?? 0) >= gateMs &&
+            !NON_EXTENSION_OWNERS.includes(b.owner)
+          ),
+      ).length,
       maxMs: inPhase.length ? Math.max(...inPhase.map((b) => b.ms)) : 0,
     };
   };
@@ -353,21 +370,25 @@ function order(name) {
 }
 
 /**
- * Collapses several runs of the same configuration into one summary. Counts
- * are deterministic, so the median is the run value itself in the normal case
- * and absorbs the rare first-run cache miss when it is not; durations stay
- * advisory. Returns the only run when there is one.
+ * Collapses several runs of the same configuration into one summary.
+ *
+ * Counts are the WORST run, never a mean: a count is something a run measured
+ * ("this extension started one subprocess"), and two runs that disagree mean
+ * the extension CAN do it — the first-run cache miss is the usual reason. A
+ * mean of 0 and 1 would print "0.5", which is not a count anyone measured and
+ * is not even a legal budget value. Durations stay medians, because they are
+ * advisory and a single slow run is not the signal they carry.
  * @param {FreezeSummary[]} runs
  * @returns {FreezeSummary}
  */
-export function medianSummary(runs) {
+export function aggregateRuns(runs) {
   const ok = runs.filter((r) => r?.probeReady);
   const use = ok.length ? ok : runs.filter(Boolean);
   if (use.length <= 1) return use[0];
   /** @type {Record<string, Counts>} */
   const owners = {};
   for (const name of new Set(use.flatMap((r) => Object.keys(r.owners)))) {
-    owners[name] = medianCounts(
+    owners[name] = worstCounts(
       use.map(
         (r) => r.owners[name] ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
       ),
@@ -379,7 +400,7 @@ export function medianSummary(runs) {
     for (const name of new Set(
       use.flatMap((r) => Object.keys(r.ownersByPhase?.[phase] ?? {})),
     )) {
-      ownersByPhase[phase][name] = medianCounts(
+      ownersByPhase[phase][name] = worstCounts(
         use.map(
           (r) =>
             r.ownersByPhase?.[phase]?.[name] ?? {
@@ -400,9 +421,9 @@ export function medianSummary(runs) {
     startupMs: med((r) => r.startupMs ?? 0),
     events: med((r) => r.events),
     samples: med((r) => r.samples),
-    total: medianCounts(use.map((r) => r.total)),
-    startup: medianCounts(use.map((r) => r.startup)),
-    idle: medianCounts(use.map((r) => r.idle)),
+    total: worstCounts(use.map((r) => r.total)),
+    startup: worstCounts(use.map((r) => r.startup)),
+    idle: worstCounts(use.map((r) => r.idle)),
     owners,
     ownersByPhase,
     // How pi ended is a fact about one process, not a median: keep the last
@@ -480,9 +501,9 @@ function worstPressure(runs) {
 }
 
 /**
- * Call sites across several runs. The count is the median, so it reconciles
- * with the per-owner table (a median too); durations and sizes are the worst
- * seen, because a duration is advisory and a reviewer looks at the worst.
+ * Call sites across several runs. The count is the worst run, so it
+ * reconciles with the per-owner table; durations and sizes are the worst seen
+ * too, because a duration is advisory and a reviewer looks at the worst.
  * @param {FreezeSummary[]} runs
  * @returns {CallSite[]}
  */
@@ -504,7 +525,7 @@ function medianCallSites(runs) {
     }
   }
   return [...out.values()]
-    .map(({ site, counts }) => ({ ...site, count: medianOf(counts) }))
+    .map(({ site, counts }) => ({ ...site, count: Math.max(0, ...counts) }))
     .sort((a, b) => b.count - a.count || b.maxMs - a.maxMs);
 }
 
@@ -527,12 +548,18 @@ function maxBand(bands) {
   };
 }
 
-/** @param {Counts[]} list @returns {Counts} */
-function medianCounts(list) {
+/**
+ * The largest count each counter reached in any run: a count is a fact one run
+ * measured, and an extension that counted 1 in one run can count 1 again.
+ * @param {Counts[]} list @returns {Counts}
+ */
+function worstCounts(list) {
+  /** @param {"syncSpawn" | "asyncSpawn" | "bigSyncFs"} k */
+  const worst = (k) => Math.max(0, ...list.map((c) => Number(c[k] ?? 0)));
   return {
-    syncSpawn: medianOf(list.map((c) => c.syncSpawn)),
-    asyncSpawn: medianOf(list.map((c) => c.asyncSpawn)),
-    bigSyncFs: medianOf(list.map((c) => c.bigSyncFs)),
+    syncSpawn: worst("syncSpawn"),
+    asyncSpawn: worst("asyncSpawn"),
+    bigSyncFs: worst("bigSyncFs"),
   };
 }
 

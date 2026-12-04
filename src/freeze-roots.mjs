@@ -2,6 +2,20 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { UsageError } from "./args.mjs";
+
+/**
+ * Owner ids the report reserves for itself. An extension whose package name is
+ * one of these would otherwise be filtered out of the per-owner checks (and,
+ * for `any`, take over the scenario-level block row), which is a silent PASS
+ * for its own counts: refuse it instead of charging it to pi.
+ */
+export const RESERVED_OWNER_IDS = Object.freeze([
+  "pi-core",
+  "node",
+  "unknown",
+  "any",
+]);
 
 /**
  * The directory an event in a stack frame is charged to: the nearest
@@ -44,6 +58,10 @@ export function extensionRoots(files) {
   const out = [];
   for (const f of files) {
     const r = extensionRoot(f);
+    if (RESERVED_OWNER_IDS.includes(r.id))
+      throw new UsageError(
+        `the extension at ${f} reports itself as "${r.id}", which this tool reserves for its own owners (${RESERVED_OWNER_IDS.join(", ")}): rename the package's "name" so its counts are attributable`,
+      );
     out.push(r);
     try {
       const real = fs.realpathSync(r.root);

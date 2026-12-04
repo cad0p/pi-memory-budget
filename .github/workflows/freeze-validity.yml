@@ -81,6 +81,24 @@ jobs:
             echo "Load average per core, the runner: $(cut -d' ' -f1 /proc/loadavg) / $(nproc)"
             node tools/validity-table.mjs .validity/*.json
           } | tee -a "$GITHUB_STEP_SUMMARY"
+      # The instrument asserts the one thing the design promises on a quiet
+      # runner: a clean extension PASSes (exit 0) and a 400 ms main-thread block
+      # FAILs (exit 1). Without this the table could be all INCONCLUSIVE and
+      # the job would still be green, which is the acceptance criterion of
+      # issue #18 asserted nowhere.
+      - name: The gate decides (clean PASSes, busy FAILs)
+        run: |
+          set -euo pipefail
+          bad=0
+          for f in .validity/clean-*.json; do
+            v=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).verdict)' "$f")
+            if [ "$v" != PASS ]; then echo "::error file=$f::clean run verdict $v (expected PASS on a quiet runner)"; bad=1; fi
+          done
+          for f in .validity/busy-*.json; do
+            v=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).verdict)' "$f")
+            if [ "$v" != FAIL ]; then echo "::error file=$f::busy run verdict $v (expected FAIL: a 400 ms main-thread block)"; bad=1; fi
+          done
+          exit "$bad"
       - name: The block gate's verdicts for those runs
         run: |
           set -euo pipefail
