@@ -1,6 +1,6 @@
 // Markdown and JSON rendering of a freeze run. Counts only; no verdict.
 
-import { NON_EXTENSION_OWNERS } from "./freeze.mjs";
+import { FREEZE_COUNTERS, NON_EXTENSION_OWNERS } from "./freeze.mjs";
 
 /** @param {number | null | undefined} n @param {number} [d] */
 function fmt(n, d = 0) {
@@ -46,21 +46,48 @@ function countCell(n, vanilla, delta) {
  */
 function phaseTable(out, title, rows, candidate, vanilla, phase) {
   out.push(title, "");
+  // The three base counters always; a step-3/4 counter only when the phase
+  // counted one on either side, so a report does not grow ten empty columns.
+  const totalC = candidate[phase];
+  const totalV = vanilla[phase];
+  /** @param {Record<string, number> | undefined} c */
+  const used = (c) =>
+    FREEZE_COUNTERS.filter(
+      (k) =>
+        c?.[k] !== undefined ||
+        totalC[k] !== undefined ||
+        totalV[k] !== undefined,
+    );
+  const columns = FREEZE_COUNTERS.filter(
+    (k) =>
+      k === "syncSpawn" ||
+      k === "asyncSpawn" ||
+      k === "bigSyncFs" ||
+      used(totalC).includes(k),
+  );
   out.push(
-    "| Owner | syncSpawn | bigSyncFs | asyncSpawn |",
-    "|---|---:|---:|---:|",
+    `| Owner | ${columns.join(" | ")} |`,
+    `|---|${columns.map(() => "---:").join("|")}|`,
   );
   for (const row of rows) {
     const c = candidate.ownersByPhase[phase][row.owner];
     const v = vanilla.ownersByPhase[phase][row.owner];
     out.push(
-      `| ${ownerCell(row.owner)} | ${countCell(c?.syncSpawn ?? 0, v?.syncSpawn ?? 0, row.delta.syncSpawn)} | ${countCell(c?.bigSyncFs ?? 0, v?.bigSyncFs ?? 0, row.delta.bigSyncFs)} | ${countCell(c?.asyncSpawn ?? 0, v?.asyncSpawn ?? 0, row.delta.asyncSpawn)} |`,
+      `| ${ownerCell(row.owner)} | ${columns
+        .map((k) => countCell(c?.[k] ?? 0, v?.[k] ?? 0, row.delta[k] ?? 0))
+        .join(" | ")} |`,
     );
   }
-  const cs = candidate[phase];
-  const vs = vanilla[phase];
   out.push(
-    `| **total** | ${countCell(cs.syncSpawn, vs.syncSpawn, cs.syncSpawn - vs.syncSpawn)} | ${countCell(cs.bigSyncFs, vs.bigSyncFs, cs.bigSyncFs - vs.bigSyncFs)} | ${countCell(cs.asyncSpawn, vs.asyncSpawn, cs.asyncSpawn - vs.asyncSpawn)} |`,
+    `| **total** | ${columns
+      .map((k) =>
+        countCell(
+          totalC[k] ?? 0,
+          totalV[k] ?? 0,
+          (totalC[k] ?? 0) - (totalV[k] ?? 0),
+        ),
+      )
+      .join(" | ")} |`,
     "",
   );
 }
@@ -208,23 +235,15 @@ export function renderFreezeMarkdown(input) {
     );
     const idle = s.candidate.idle;
     const idleVanilla = s.vanilla.idle;
-    const idleNonZero =
-      idle.syncSpawn +
-        idle.bigSyncFs +
-        idle.asyncSpawn +
-        idleVanilla.syncSpawn +
-        idleVanilla.bigSyncFs +
-        idleVanilla.asyncSpawn >
-      0;
+    const idleNonZero = FREEZE_COUNTERS.some(
+      (k) => (idle[k] ?? 0) > 0 || (idleVanilla[k] ?? 0) > 0,
+    );
     if (idleNonZero) {
       phaseTable(
         out,
         "Idle phase (after the first RPC reply), reported and never gated: background work that lands here is not a freeze.",
-        (delta?.idle ?? []).filter(
-          (x) =>
-            x.delta.syncSpawn !== 0 ||
-            x.delta.bigSyncFs !== 0 ||
-            x.delta.asyncSpawn !== 0,
+        (delta?.idle ?? []).filter((x) =>
+          FREEZE_COUNTERS.some((k) => (x.delta[k] ?? 0) !== 0),
         ),
         s.candidate,
         s.vanilla,
@@ -281,7 +300,7 @@ export function renderFreezeMarkdown(input) {
     const owned = sites.filter((x) => !NON_EXTENSION_OWNERS.includes(x.owner));
     if (!owned.length) {
       out.push(
-        "No sync subprocess, async subprocess or large sync fs operation was counted for the extension under test in this scenario (pi's own and node's events are listed below for context).",
+        "No sync subprocess, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted for the extension under test in this scenario (pi's own and node's events are listed below for context).",
         "",
       );
     }
@@ -297,10 +316,7 @@ export function renderFreezeMarkdown(input) {
       }
       out.push("");
     } else {
-      out.push(
-        "No sync subprocess, async subprocess or large sync fs operation was counted in this scenario.",
-        "",
-      );
+      out.push("No counted event was attributed in this scenario.", "");
     }
     const blocks = s.candidate.blocks.items;
     if (blocks.length) {

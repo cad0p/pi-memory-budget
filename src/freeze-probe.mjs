@@ -25,6 +25,13 @@ const ROOTS_VAR = "PMB_FREEZE_ROOTS";
 const PI_ROOTS_VAR = "PMB_FREEZE_PI_ROOTS";
 const BIG_FS_VAR = "PMB_FREEZE_BIG_FS_KB";
 const SAMPLE_VAR = "PMB_FREEZE_SAMPLE_MS";
+const C4_ROOTS_VAR = "PMB_FREEZE_C4_ROOTS";
+const C4_MAX_KB_VAR = "PMB_FREEZE_C4_MAX_KB";
+
+/** The plan's ceiling for a file whose previous bytes are compared. */
+const IDENTICAL_MAX_BYTES = 4 * 1024 * 1024;
+/** A timer shorter than this is not "long-lived" (plan C9). */
+const LONG_TIMER_MS = 10_000;
 
 /** Advisory band floor (ms): the owner-approved perception threshold is 75 ms. */
 const BLOCK_ADVISORY_MS = 20;
@@ -64,14 +71,29 @@ function run() {
   const piRoots = parseStringList(process.env[PI_ROOTS_VAR]);
   const bigFsKb = positiveNumber(process.env[BIG_FS_VAR], 256);
   const sampleMs = positiveNumber(process.env[SAMPLE_VAR], 10);
+  // The dirs whose rewrites are compared (the agent dir and the run's cwd).
+  /** @type {string[]} */
+  const c4Roots = parseStringList(process.env[C4_ROOTS_VAR]);
+  const c4MaxBytes = Math.min(
+    IDENTICAL_MAX_BYTES,
+    positiveNumber(process.env[C4_MAX_KB_VAR], 4096) * 1024,
+  );
   for (const k of Object.keys(process.env))
     if (k.startsWith("PMB_FREEZE_")) delete process.env[k];
 
   // Captured before any wrapping: the probe must never count or re-enter itself.
+  // `raw.writeFileSync` etc. are read before the wrappers below replace the
+  // exports, so an internal read or write never re-enters a wrapper.
   const raw = {
     writeSync: fs.writeSync,
     openSync: fs.openSync,
     statSync: fs.statSync,
+    promises: {
+      readFile: fs.promises.readFile.bind(fs.promises),
+      stat: fs.promises.stat.bind(fs.promises),
+      writeFile: fs.promises.writeFile.bind(fs.promises),
+    },
+    writeFile: fs.writeFile,
     spawnSync: cp.spawnSync,
     execSync: cp.execSync,
     execFileSync: cp.execFileSync,
@@ -94,7 +116,7 @@ function run() {
   const probeFile = import.meta.filename;
   const nodeDir = process.execPath.replace(/\/[^/]*$/, "");
 
-  /** @type {"startup" | "idle"} */
+  /** @type {"startup" | "idle" | "timer"} */
   let phase = "startup";
   /** Iterations of the calibration loop that cost ~CALIBRATION_TARGET_MS of CPU. */
   let calibrationIters = 0;
@@ -126,6 +148,120 @@ function run() {
   const recentSync = [];
   /** Depth of nested fs wrappers (fs.writeFileSync internally calls writeSync). */
   let fsDepth = 0;
+
+  /** @param {unknown} v @returns {number} bytes of a write payload */
+  function payloadBytes(v) {
+    if (typeof v === "string") return Buffer.byteLength(v);
+    if (Buffer.isBuffer(v)) return v.length;
+    if (ArrayBuffer.isView(v)) return v.byteLength;
+    return 0;
+  }
+
+  /** @param {unknown} v @param {unknown} options @returns {Buffer | null} */
+  function payloadBuffer(v, options) {
+    if (typeof v === "string") {
+      const encoding =
+        typeof options === "string"
+          ? options
+          : options && typeof options === "object" && "encoding" in options
+            ? /** @type {{ encoding?: BufferEncoding }} */ (options).encoding
+            : undefined;
+      return Buffer.from(v, /** @type {BufferEncoding} */ (encoding ?? "utf8"));
+    }
+    if (Buffer.isBuffer(v)) return v;
+    if (ArrayBuffer.isView(v))
+      return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+    return null;
+  }
+
+  /** @param {string} file @returns {boolean} */
+  function withinC4(file) {
+    const abs = file.startsWith("/")
+      ? file
+      : process.cwd().replace(/[\\/]$/, "") + "/" + file;
+    for (const root of c4Roots)
+      if (abs === root || abs.startsWith(root + "/")) return true;
+    return false;
+  }
+
+  /**
+   * C4: a write whose bytes equal the file's current content. The previous
+   * content is read with the captured (unwrapped) fs functions, so the
+   * comparison itself is never counted, and only files inside the configured
+   * roots up to the size ceiling are considered: an identical rewrite of a
+   * session file is not interesting, an identical rewrite of the alias cache
+   * every session is.
+   * @param {unknown} file
+   * @param {unknown} data
+   * @param {unknown} options
+   * @returns {boolean}
+   */
+  function identicalRewriteSync(file, data, options) {
+    if (c4Roots.length === 0 || typeof file !== "string") return false;
+    if (!withinC4(file)) return false;
+    const next = payloadBuffer(data, options);
+    if (next === null || next.length > c4MaxBytes) return false;
+    try {
+      const st = raw.statSync(file);
+      if (!st.isFile() || st.size > c4MaxBytes) return false;
+      const prev = raw.readFileSync(file);
+      return prev.length === next.length && prev.equals(next);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * The async form of the same check, used by fs.writeFile and
+   * fs.promises.writeFile: the previous bytes are read before the write is
+   * issued, with a stat first, so a large file is never read.
+   * @param {unknown} file
+   * @param {unknown} data
+   * @param {unknown} options
+   * @returns {Promise<boolean>}
+   */
+  async function identicalRewriteAsync(file, data, options) {
+    if (c4Roots.length === 0 || typeof file !== "string") return false;
+    if (!withinC4(file)) return false;
+    const next = payloadBuffer(data, options);
+    if (next === null || next.length > c4MaxBytes) return false;
+    try {
+      const st = await raw.promises.stat(file);
+      if (!st.isFile() || st.size > c4MaxBytes) return false;
+      const prev = await raw.promises.readFile(file);
+      return prev.length === next.length && prev.equals(next);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * @param {string} api
+   * @param {string} path
+   * @param {number} bytes
+   * @param {string | null} callSite
+   * @param {string} owner
+   */
+  function emitIdentical(api, path, bytes, callSite, owner) {
+    emit({
+      kind: "identicalRewrites",
+      api,
+      path,
+      owner,
+      callSite,
+      kb: number(bytes / 1024, 1),
+      sizeBytes: bytes,
+    });
+  }
+
+  /** @returns {{ owner: string, callSite: string | null }} */
+  function attributeHere() {
+    try {
+      return attribute(captureStack());
+    } catch {
+      return { owner: "unknown", callSite: null };
+    }
+  }
 
   /**
    * @param {"syncSpawn" | "bigSyncFs"} kind
@@ -333,12 +469,85 @@ function run() {
   f.readFileSync = wrapFs(raw.readFileSync, "readFileSync", (_a, r) =>
     sizeOf(r),
   );
-  f.writeFileSync = wrapFs(raw.writeFileSync, "writeFileSync", (a) =>
-    sizeOf(a[1]),
-  );
+  // C3 + C4 for the synchronous write: the record and the big-write check are
+  // the same call, so the previous content is read once, before the write.
+  /** @type {(...args: any[]) => any} */
+  f.writeFileSync = (...args) => {
+    const [file, data, options] = args;
+    if (writing) return raw.writeFileSync(file, data, options);
+    fsDepth++;
+    const depth = fsDepth;
+    const start = now();
+    const identical =
+      depth === 1 ? identicalRewriteSync(file, data, options) : false;
+    try {
+      return raw.writeFileSync(file, data, options);
+    } finally {
+      fsDepth--;
+      if (depth === 1) {
+        const bytes = sizeOf(data);
+        recordFs(
+          "writeFileSync",
+          start,
+          bytes,
+          typeof file === "string" ? file : undefined,
+        );
+        if (identical && typeof file === "string") {
+          const at = attributeHere();
+          emitIdentical("writeFileSync", file, bytes, at.callSite, at.owner);
+        }
+      }
+    }
+  };
   f.appendFileSync = wrapFs(raw.appendFileSync, "appendFileSync", (a) =>
     sizeOf(a[1]),
   );
+  // C4 for the callback form: only the callback form is instrumented, because
+  // the no-callback form throws synchronously and must keep doing so.
+  /** @type {(...args: any[]) => any} */
+  f.writeFile = (...args) => {
+    const [file, data, options, callback] = args;
+    const cb =
+      typeof options === "function"
+        ? options
+        : typeof callback === "function"
+          ? callback
+          : null;
+    const opts = typeof options === "function" ? undefined : options;
+    if (!cb || writing || typeof file !== "string")
+      return raw.writeFile(file, data, options, callback);
+    const at = attributeHere();
+    const bytes = payloadBytes(data);
+    void identicalRewriteAsync(file, data, opts)
+      .then((identical) => {
+        raw.writeFile(file, data, opts, (/** @type {any} */ err) => {
+          try {
+            if (!err && identical)
+              emitIdentical("writeFile", file, bytes, at.callSite, at.owner);
+          } finally {
+            /** @type {(...a: any[]) => void} */ (cb)(err);
+          }
+        });
+      })
+      .catch(() => raw.writeFile(file, data, opts, cb));
+  };
+  // C4 for the promise form: the previous bytes are read before the write is
+  // issued, never by blocking the loop with a synchronous read.
+  const fsp = /** @type {Record<string, any>} */ (
+    /** @type {unknown} */ (fs.promises)
+  );
+  /** @type {(...args: any[]) => Promise<any>} */
+  fsp.writeFile = async (...args) => {
+    const [file, data, options] = args;
+    if (writing) return raw.promises.writeFile(file, data, options);
+    const at = attributeHere();
+    const bytes = payloadBytes(data);
+    const identical = await identicalRewriteAsync(file, data, options);
+    const result = await raw.promises.writeFile(file, data, options);
+    if (identical && typeof file === "string")
+      emitIdentical("promises.writeFile", file, bytes, at.callSite, at.owner);
+    return result;
+  };
   f.copyFileSync = wrapFs(raw.copyFileSync, "copyFileSync", (a) => {
     try {
       return raw.statSync(String(a[0])).size;
@@ -357,6 +566,138 @@ function run() {
   // the wrappers too; pi's TypeScript loader requires extensions through jiti,
   // which does not go through Node's loader for those imports.
   syncBuiltinESMExports();
+
+  // --- C9: long-lived timers ------------------------------------------------
+
+  /**
+   * Timers at or over 10 s are the shape that keeps a process busy after the
+   * session is gone (a scheduler armed per child, a distill tick). The probe
+   * keeps the handles so it can report those still armed at the end of a
+   * phase, and so the `timer` scenario can fire each one once.
+   *
+   * The global functions are wrapped, not `node:timers`: pi and the extensions
+   * use the globals. A handle created by a module that captured `setTimeout`
+   * from `node:timers` before the probe loaded cannot exist — this file is the
+   * first thing the process evaluates.
+   */
+  const rawSetTimeout = globalThis.setTimeout;
+  const rawSetInterval = globalThis.setInterval;
+  const rawClearTimeout = globalThis.clearTimeout;
+  const rawClearInterval = globalThis.clearInterval;
+  const longTimers = new Map();
+  const handleIds = new WeakMap();
+  let timerSeq = 0;
+
+  /** @param {"setTimeout" | "setInterval"} kind @param {any} rawFn */
+  function wrapLongTimer(kind, rawFn) {
+    /** @this {any} @param {(...a: any[]) => void} fn @param {number} delay @param {...any} args */
+    return function (fn, delay, ...args) {
+      if (
+        typeof fn !== "function" ||
+        typeof delay !== "number" ||
+        delay < LONG_TIMER_MS ||
+        writing
+      )
+        return rawFn.call(globalThis, fn, delay, ...args);
+      const at = attributeHere();
+      const id = ++timerSeq;
+      /** @type {any} */
+      let handle;
+      /** @param {...any} cbArgs */
+      const fire = (...cbArgs) => {
+        if (kind === "setTimeout") longTimers.delete(id);
+        return fn.apply(this, cbArgs);
+      };
+      handle = rawFn.call(globalThis, fire, delay, ...args);
+      longTimers.set(id, {
+        id,
+        kind,
+        delay,
+        owner: at.owner,
+        callSite: at.callSite,
+        createdPhase: phase,
+        fire: fn,
+        handle,
+        cleared: false,
+      });
+      if (handle && typeof handle === "object") handleIds.set(handle, id);
+      return handle;
+    };
+  }
+
+  /** @param {any} rawClear @param {any} handle */
+  function clearLongTimer(rawClear, handle) {
+    const id = handle && typeof handle === "object" ? handleIds.get(handle) : 0;
+    if (id) {
+      const t = longTimers.get(id);
+      if (t) t.cleared = true;
+      longTimers.delete(id);
+    }
+    return rawClear.call(globalThis, handle);
+  }
+
+  /** @type {any} */ (globalThis).setTimeout = wrapLongTimer(
+    "setTimeout",
+    rawSetTimeout,
+  );
+  /** @type {any} */ (globalThis).setInterval = wrapLongTimer(
+    "setInterval",
+    rawSetInterval,
+  );
+  /** @type {any} */ (globalThis).clearTimeout = (/** @type {any} */ h) =>
+    clearLongTimer(rawClearTimeout, h);
+  /** @type {any} */ (globalThis).clearInterval = (/** @type {any} */ h) =>
+    clearLongTimer(rawClearInterval, h);
+
+  /**
+   * One event per timer still armed at the end of `phaseName`, so the call
+   * site table names where it was created and a per-owner count is exact.
+   * @param {"startup" | "idle" | "timer"} phaseName
+   */
+  function emitArmedLongTimers(phaseName) {
+    for (const t of longTimers.values()) {
+      if (t.createdPhase !== phaseName) continue;
+      emit({
+        kind: "longLivedTimers",
+        owner: t.owner,
+        callSite: t.callSite,
+        api: t.kind,
+        ms: t.delay,
+      });
+    }
+  }
+
+  /**
+   * The seam a harness command uses (the `timer` scenario): fire every armed
+   * long timer once inside a `timer` phase, then let its work drain. The one
+   * place a phase is wrapped around a callback the probe itself invokes; the
+   * plan allows ALS only here, and a global phase is enough because the probe
+   * owns the call.
+   */
+  const seam = {
+    /** @param {number} [drainMs] @returns {Promise<number>} timers fired */
+    async fireTimers(drainMs = 500) {
+      const list = [...longTimers.values()];
+      if (!list.length) return 0;
+      phase = "timer";
+      emit({ kind: "phase", to: "timer", why: "timer-scenario" });
+      for (const t of list) {
+        if (t.kind === "setTimeout") longTimers.delete(t.id);
+        try {
+          t.fire();
+        } catch {
+          // a timer that throws is pi's failure, not the probe's
+        }
+      }
+      await new Promise((resolve) => rawSetTimeout(resolve, drainMs));
+      phase = "idle";
+      emit({ kind: "phase", to: "idle", why: "timer-drained" });
+      return list.length;
+    },
+    /** @returns {string} */
+    phase: () => phase,
+  };
+  /** @type {any} */ (globalThis)[Symbol.for("pmb.freeze.probe")] = seam;
 
   // --- phases ---------------------------------------------------------------
 
@@ -398,6 +739,9 @@ function run() {
   const stdout = /** @type {any} */ (process.stdout);
   const stdoutWrite = (/** @type {any[]} */ ...args) => {
     if (sawRpcResponse(args[0])) {
+      // The startup phase ends here: a timer still armed from it is the count
+      // C9 gates, and it must be emitted before the phase flips.
+      emitArmedLongTimers("startup");
       phase = "idle";
       emit({
         kind: "phase",
@@ -590,6 +934,12 @@ function run() {
   sampler.unref?.();
 
   process.on("exit", () => {
+    // A timer still armed when the process ends belongs to the phase it was
+    // created in. Startup timers were already emitted when the phase closed;
+    // emitting `phase` covers the probe run that never saw an RPC reply, and
+    // the idle phase covers everything after it. A startup timer is never
+    // charged twice, because the phase is no longer startup once it closed.
+    emitArmedLongTimers(/** @type {"startup" | "idle" | "timer"} */ (phase));
     emit({
       kind: "summary",
       samples: sampleTicks,
