@@ -254,7 +254,10 @@ export function summarizeFreeze(events, opts = {}) {
       typeof e.count === "number"
         ? e.count
         : 1;
-    if (by <= 0) continue;
+    // A zero provider state is a measurement: "this run saw no configured
+    // provider", not "the harness failed". It stays a 0 row (the per-owner
+    // bucket exists); a zero timer state has nothing to report.
+    if (by <= 0 && which !== "providerState") continue;
     bump(bucket, which, by);
     bump(total, which, by);
     const phase = phaseOf(e);
