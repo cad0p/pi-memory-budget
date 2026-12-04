@@ -16,6 +16,7 @@
 import cp from "node:child_process";
 import diagnosticsChannel from "node:diagnostics_channel";
 import fs from "node:fs";
+import { Session } from "node:inspector";
 import { syncBuiltinESMExports } from "node:module";
 import vm from "node:vm";
 import { isMainThread } from "node:worker_threads";
@@ -28,6 +29,7 @@ const BIG_FS_VAR = "PMB_FREEZE_BIG_FS_KB";
 const SAMPLE_VAR = "PMB_FREEZE_SAMPLE_MS";
 const C4_ROOTS_VAR = "PMB_FREEZE_C4_ROOTS";
 const C4_MAX_KB_VAR = "PMB_FREEZE_C4_MAX_KB";
+const PROFILE_VAR = "PMB_FREEZE_PROFILE";
 
 /** The plan's ceiling for a file whose previous bytes are compared. */
 const IDENTICAL_MAX_BYTES = 4 * 1024 * 1024;
@@ -79,6 +81,10 @@ function run() {
     IDENTICAL_MAX_BYTES,
     positiveNumber(process.env[C4_MAX_KB_VAR], 4096) * 1024,
   );
+  // Diagnostic only: profiling is off unless the runner asked for it, and it
+  // is stopped when the startup phase closes, so the profile is the block's
+  // suspect list and nothing else.
+  const profileOut = process.env[PROFILE_VAR] ?? null;
   for (const k of Object.keys(process.env))
     if (k.startsWith("PMB_FREEZE_")) delete process.env[k];
 
@@ -119,6 +125,59 @@ function run() {
 
   /** @type {"startup" | "idle" | "reload" | "shutdown" | "timer"} */
   let phase = "startup";
+  /** @type {Session | null} */
+  let profiler = null;
+
+  function startProfile() {
+    if (!profileOut || profiler) return;
+    try {
+      const session = new Session();
+      session.connect();
+      profiler = session;
+      session.post("Profiler.enable", () => {
+        session.post("Profiler.setSamplingInterval", { interval: 1000 }, () => {
+          session.post("Profiler.start", (e) => {
+            if (!e) return;
+            profiler = null;
+            try {
+              session.disconnect();
+            } catch {
+              // diagnostic only
+            }
+          });
+        });
+      });
+    } catch {
+      profiler = null;
+    }
+  }
+
+  function stopProfile() {
+    const session = profiler;
+    if (!session || !profileOut) return;
+    profiler = null;
+    try {
+      session.post("Profiler.stop", (err, res) => {
+        try {
+          if (!err && res?.profile)
+            raw.writeFileSync(profileOut, JSON.stringify(res.profile));
+        } catch {
+          // diagnostic only
+        }
+        try {
+          session.disconnect();
+        } catch {
+          // already gone
+        }
+      });
+    } catch {
+      try {
+        session.disconnect();
+      } catch {
+        // already gone
+      }
+    }
+  }
   /** Iterations of the calibration loop that cost ~CALIBRATION_TARGET_MS of CPU. */
   let calibrationIters = 0;
   let writing = false;
@@ -841,6 +900,7 @@ function run() {
       // The startup phase ends here: a timer still armed from it is the count
       // C9 gates, and it must be emitted before the phase flips.
       emitArmedLongTimers("startup");
+      stopProfile();
       phase = "idle";
       emit({
         kind: "phase",
@@ -1033,6 +1093,7 @@ function run() {
   sampler.unref?.();
 
   process.on("exit", () => {
+    stopProfile();
     // A timer still armed when the process ends belongs to the phase it was
     // created in. Startup timers were already emitted when the phase closed;
     // emitting `phase` covers the probe run that never saw an RPC reply, and
@@ -1049,6 +1110,7 @@ function run() {
     });
   });
 
+  startProfile();
   emit({ kind: "ready", pid: process.pid, sampleMs, bigFsKb });
   // First calibration: the host as the run found it, before pi's own code.
   calibrate();

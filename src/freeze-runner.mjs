@@ -89,6 +89,8 @@ export const FREEZE_PROVIDER = fileURLToPath(
  * @property {string} [scenario] which scenario drives the run (default fresh):
  *   turn/child drive a scripted model turn; reload/shutdown/timer send the
  *   harness command after the first reply
+ * @property {boolean} [profile] write a V8 CPU profile of the startup phase to
+ *   <outFile>.cpuprofile (diagnostic; adds sampling overhead)
  */
 
 /**
@@ -105,6 +107,7 @@ export const FREEZE_PROVIDER = fileURLToPath(
  * @property {import("./freeze-pressure.mjs").HostPressure | null} pressure host
  *   pressure read just before the spawn and just after the process was gone
  * @property {string} outFile
+ * @property {string | null} profileFile the .cpuprofile the probe wrote, if profiling
  */
 
 /** A one-shot token: the probe deletes it, so node descendants are not probed. */
@@ -149,6 +152,7 @@ export async function measureFreeze(spec) {
     }),
   ];
   const arm = token();
+  const profileFile = spec.profile ? `${spec.outFile}.cpuprofile` : null;
   const env = {
     ...PI_QUIET_ENV,
     // Transpile cost is cache-state dependent; counts are not, but a uniform
@@ -169,11 +173,13 @@ export async function measureFreeze(spec) {
     PMB_FREEZE_C4_MAX_KB: "4096",
     // The harness reads its own prefix: the probe deletes every PMB_FREEZE_*
     // variable before pi's code (and the harness factory) runs.
+    ...(profileFile ? { PMB_FREEZE_PROFILE: profileFile } : {}),
     PMB_HARNESS_OUT: spec.outFile,
     PMB_HARNESS_ROOTS: JSON.stringify(spec.roots),
     PMB_HARNESS_PI_ROOTS: JSON.stringify(spec.piRoots),
   };
   fs.rmSync(spec.outFile, { force: true });
+  if (profileFile) fs.rmSync(profileFile, { force: true });
   const pressureBefore = hostSnapshot();
   const child = spawn(spec.pi.command, args, {
     cwd: spec.cwd,
@@ -391,5 +397,6 @@ export async function measureFreeze(spec) {
     probed: events.some((e) => e.kind === "ready"),
     pressure,
     outFile: spec.outFile,
+    profileFile: profileFile && fs.existsSync(profileFile) ? profileFile : null,
   };
 }
