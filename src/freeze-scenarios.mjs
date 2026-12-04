@@ -10,14 +10,22 @@
 export const FREEZE_SCENARIOS = Object.freeze([
   "fresh",
   "resume",
+  "turn",
+  "child",
   "reload",
   "shutdown",
   "timer",
 ]);
 
+/** @typedef {typeof FREEZE_SCENARIOS[number]} FreezeScenario */
+
 /** The global phases an event can carry, in report order. */
+/** @typedef {typeof FREEZE_PHASES[number]} FreezePhase */
+
 export const FREEZE_PHASES = Object.freeze([
   "startup",
+  "turn",
+  "child",
   "reload",
   "shutdown",
   "timer",
@@ -31,6 +39,8 @@ export const FREEZE_PHASES = Object.freeze([
 export const FREEZE_GATE_PHASE = Object.freeze({
   fresh: "startup",
   resume: "startup",
+  turn: "turn",
+  child: "child",
   reload: "reload",
   shutdown: "shutdown",
   timer: "timer",
@@ -46,7 +56,7 @@ export function freezeGatePhase(scenario) {
 
 /**
  * @param {unknown} name
- * @returns {name is "fresh" | "resume" | "reload" | "shutdown" | "timer"}
+ * @returns {name is "fresh" | "resume" | "turn" | "child" | "reload" | "shutdown" | "timer"}
  */
 export function isFreezeScenario(name) {
   return typeof name === "string" && FREEZE_SCENARIOS.includes(name);

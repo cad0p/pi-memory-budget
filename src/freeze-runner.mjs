@@ -19,10 +19,16 @@ export const FREEZE_HARNESS = fileURLToPath(
   new URL("./freeze-harness.js", import.meta.url),
 );
 
+/** The scripted provider, loaded with -e only in turn/child runs (candidate
+ * and vanilla alike): the offline model those scenarios talk to. */
+export const FREEZE_PROVIDER = fileURLToPath(
+  new URL("./freeze-provider.js", import.meta.url),
+);
+
 /**
  * @typedef {object} FreezeEvent
  * @property {number} t ms since the probe loaded
- * @property {"startup" | "idle"} phase
+ * @property {import("./freeze-scenarios.mjs").FreezePhase} phase
  * @property {string} kind "ready" | "phase" | "syncSpawn" | "asyncSpawn" | "bigSyncFs" | "block" | "summary"
  * @property {string} [owner] attributed owner id, "pi-core", "node", "unknown" or "any"
  * @property {string | null} [callSite] first frame inside the owner's root
@@ -78,8 +84,11 @@ export const FREEZE_HARNESS = fileURLToPath(
  * @property {number} [bigFsKb] sync fs size threshold in KiB (default 256)
  * @property {number} [sampleMs] probe's block sampler interval (default 10)
  * @property {string[]} [extraArgs]
+ * @property {{ text?: string, tool?: string, args?: Record<string, unknown>, sync?: boolean }[]} [script]
+ *   the scripted provider's answers, one per model request (turn/child only)
  * @property {string} [scenario] which scenario drives the run (default fresh):
- *   reload/shutdown/timer send the harness command after the first reply
+ *   turn/child drive a scripted model turn; reload/shutdown/timer send the
+ *   harness command after the first reply
  */
 
 /**
@@ -111,15 +120,32 @@ function token() {
 export async function measureFreeze(spec) {
   const idleMs = spec.idleMs ?? 2000;
   const readyTimeoutMs = spec.readyTimeoutMs ?? 90000;
+  const scenario = spec.scenario ?? "fresh";
+  const scripted = scenario === "turn" || scenario === "child";
+  // The child scenario needs an extension to spawn it: vanilla loads none, so
+  // its run answers a plain turn instead. The candidate-minus-vanilla delta is
+  // then exactly what the extension's child costs, and the vanilla child phase
+  // is honestly empty rather than a fake child with no spawner.
+  const driveChild = scenario === "child" && spec.extensions.length > 0;
+  const script =
+    scenario === "child" && !driveChild
+      ? [{ text: "pmb-ok", sync: true }]
+      : spec.script;
   const args = [
     ...spec.pi.args,
     ...buildPiArgs({
       extensions: spec.extensions,
-      // The harness is not part of the measured set: it is not in `roots`, so
-      // its frames attribute as pi-core/unknown and cancel against vanilla.
-      harnessExtensions: [FREEZE_HARNESS],
+      // The harness and the scripted provider are not part of the measured
+      // set: they are not in `roots`, so their frames attribute as
+      // pi-core/unknown and cancel against vanilla.
+      harnessExtensions: scripted
+        ? [FREEZE_HARNESS, FREEZE_PROVIDER]
+        : [FREEZE_HARNESS],
       sessionFile: spec.sessionFile,
-      extraArgs: spec.extraArgs,
+      extraArgs: [
+        ...(scripted ? ["--provider", "pmb", "--model", "script"] : []),
+        ...(spec.extraArgs ?? []),
+      ],
     }),
   ];
   const arm = token();
@@ -128,6 +154,7 @@ export async function measureFreeze(spec) {
     // Transpile cost is cache-state dependent; counts are not, but a uniform
     // cost keeps the advisory timings comparable between runs.
     JITI_FS_CACHE: "false",
+    ...(script ? { PMB_HARNESS_SCRIPT: JSON.stringify(script) } : {}),
     ...spec.env,
     NODE_OPTIONS: [spec.env?.NODE_OPTIONS, `--import=${FREEZE_PROBE}`]
       .filter(Boolean)
@@ -255,9 +282,40 @@ export async function measureFreeze(spec) {
       );
     // Scenario driver: the phase is opened by the harness command, not by the
     // runner, so the counts land where the work happened.
-    const scenario = spec.scenario ?? "fresh";
     let expectedExit = false;
-    if (scenario === "reload") {
+    if (scenario === "turn" || scenario === "child") {
+      send({ id: "pmb-turn", type: "prompt", message: "/pmb-turn" });
+      const opened = await waitFor(
+        () =>
+          eventsSoFar().some(
+            (e) => e.kind === "harnessTurn" && e.step === "start",
+          ),
+        15000,
+      );
+      if (!opened) throw new Error("the harness turn phase did not open");
+      send({ id: "pmb-prompt", type: "prompt", message: "pmb: run the turn" });
+      if (driveChild) {
+        const child = await waitFor(
+          () =>
+            eventsSoFar().some(
+              (e) => e.kind === "harnessChild" && e.step === "done",
+            ),
+          120000,
+        );
+        if (!child)
+          throw new Error(
+            "the scripted child's first model request never arrived",
+          );
+      }
+      const ended = await waitFor(
+        () =>
+          eventsSoFar().some(
+            (e) => e.kind === "harnessTurn" && e.step === "done",
+          ),
+        120000,
+      );
+      if (!ended) throw new Error("the scripted turn never reached agent_end");
+    } else if (scenario === "reload") {
       send({ id: "pmb-reload", type: "prompt", message: "/pmb-reload" });
       const done = await waitFor(
         () =>
