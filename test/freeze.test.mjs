@@ -191,9 +191,9 @@ test("summarizeFreeze counts per owner and phase, and bands the blocks", () => {
       ms: 120,
       cpuMs: 110,
       owner: "fx",
-      ownerFrom: "recent-sync",
+      ownerFrom: "spanning-sync",
       callSite: "d:4:4",
-      spanning: false,
+      spanning: true,
       qualified: true,
     },
     {
@@ -203,7 +203,7 @@ test("summarizeFreeze counts per owner and phase, and bands the blocks", () => {
       ms: 40,
       cpuMs: 2,
       owner: "any",
-      ownerFrom: "any",
+      ownerFrom: "none",
       callSite: null,
       spanning: false,
       qualified: false,
@@ -245,6 +245,21 @@ test("summarizeFreeze counts per owner and phase, and bands the blocks", () => {
     bigSyncFs: 2,
   });
   assert.deepEqual(summary.idle, { syncSpawn: 0, asyncSpawn: 1, bigSyncFs: 0 });
+  assert.deepEqual(summary.ownersByPhase.startup.fx, {
+    syncSpawn: 2,
+    asyncSpawn: 0,
+    bigSyncFs: 1,
+  });
+  assert.deepEqual(summary.ownersByPhase.idle.fx, {
+    syncSpawn: 0,
+    asyncSpawn: 1,
+    bigSyncFs: 0,
+  });
+  assert.equal(
+    summary.ownersByPhase.startup["pi-core"]?.bigSyncFs,
+    1,
+    "the startup phase keeps its own pi-core row",
+  );
   assert.deepEqual(summary.total, {
     syncSpawn: 2,
     asyncSpawn: 1,
@@ -265,11 +280,14 @@ test("summarizeFreeze counts per owner and phase, and bands the blocks", () => {
   );
 });
 
-test("summarizeFreeze falls back to the runner's clock when the probe never saw the reply", () => {
+test("there is no runner-side phase cut: without the probe's own boundary every event stays in startup", () => {
   /** @type {import("../src/freeze-runner.mjs").FreezeEvent[]} */
   const events = [
     { t: 0, phase: "startup", kind: "ready" },
-    // no phase event: think a pi build that writes RPC to fd 1, not stdout
+    // no phase event: think a pi build that writes RPC to fd 1, not stdout.
+    // The runner's clock would cut at 500 ms here, but spawn and process start
+    // are different clocks: the cut would charge idle work to startup, or the
+    // reverse, with nothing in the report saying so.
     { t: 100, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
     { t: 900, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
     {
@@ -282,22 +300,22 @@ test("summarizeFreeze falls back to the runner's clock when the probe never saw 
       owner: "fx",
     },
   ];
-  const s = summarizeFreeze(events, { idleCutMs: 500 });
-  assert.equal(s.phaseSource, "runner");
-  assert.equal(s.startupMs, 500);
-  assert.deepEqual(s.startup, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
-  assert.deepEqual(s.idle, { syncSpawn: 1, asyncSpawn: 0, bigSyncFs: 0 });
-  assert.equal(s.blocks.items[0].phase, "idle");
-  // and the probe's own boundary wins when it exists
-  const withProbe = summarizeFreeze(
-    [
-      { t: 0, phase: "startup", kind: "ready" },
-      { t: 100, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
-      { t: 200, phase: "idle", kind: "phase", to: "idle", startupMs: 200 },
-      { t: 200, phase: "idle", kind: "syncSpawn", owner: "fx", ms: 1 },
-    ],
-    { idleCutMs: 5000 },
-  );
+  // no runner clock reading is accepted at all: the option is gone, so a
+  // fallback cut cannot be reintroduced by passing one
+  const s = summarizeFreeze(events, { run: null });
+  assert.equal(s.phaseSource, "none");
+  assert.equal(s.startupMs, null);
+  assert.deepEqual(s.startup, { syncSpawn: 2, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.deepEqual(s.idle, { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 });
+  assert.equal(s.blocks.items[0].phase, "startup");
+  assert.deepEqual(s.ownersByPhase.idle, {});
+  // the probe's own boundary is the only one that exists
+  const withProbe = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 100, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
+    { t: 200, phase: "idle", kind: "phase", to: "idle", startupMs: 200 },
+    { t: 200, phase: "idle", kind: "syncSpawn", owner: "fx", ms: 1 },
+  ]);
   assert.equal(withProbe.phaseSource, "probe");
   assert.deepEqual(withProbe.startup, {
     syncSpawn: 1,
@@ -311,6 +329,62 @@ test("summarizeFreeze falls back to the runner's clock when the probe never saw 
   });
 });
 
+test("blocks are banded at the 75 ms gate and a 20-75 ms gap is only advisory", () => {
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+    // 30 ms of real CPU: qualified by the CPU rule, but under the gate, so it
+    // is advisory only and must not appear in any gate-facing count.
+    {
+      t: 10,
+      phase: "startup",
+      kind: "block",
+      ms: 30,
+      cpuMs: 29,
+      qualified: true,
+      owner: "any",
+      ownerFrom: "none",
+    },
+    // 150 ms of CPU: over the gate and qualified.
+    {
+      t: 20,
+      phase: "startup",
+      kind: "block",
+      ms: 150,
+      cpuMs: 148,
+      qualified: true,
+      owner: "pi-core",
+      ownerFrom: "none",
+    },
+    // 90 ms with almost no CPU and no spanning call: over the gate but NOT
+    // qualified — a descheduled process, so it must not count either.
+    {
+      t: 30,
+      phase: "startup",
+      kind: "block",
+      ms: 90,
+      cpuMs: 4,
+      qualified: false,
+      owner: "any",
+      ownerFrom: "none",
+    },
+  ]);
+  assert.equal(s.blocks.over20, 3);
+  assert.equal(s.blocks.over75, 2, "30 ms is under the gate");
+  assert.equal(s.blocks.qualifiedOver75, 1, "only the 150 ms CPU block gates");
+  const advisory = s.blocks.items.filter((b) => b.ms < BLOCK_GATE_MS);
+  assert.deepEqual(
+    advisory.map((b) => [b.ms, b.qualified]),
+    [[30, true]],
+    "a 30 ms CPU gap is recorded as qualified and still stays advisory",
+  );
+  assert.equal(
+    s.blocks.items.some((b) => b.ms === 90 && b.qualified),
+    false,
+    "an unqualified 90 ms gap is not a gate candidate",
+  );
+});
+
 test("freezeDelta subtracts vanilla and lists extension owners before pi-core", () => {
   const cand = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
@@ -321,7 +395,7 @@ test("freezeDelta subtracts vanilla and lists extension owners before pi-core", 
     { t: 0, phase: "startup", kind: "ready" },
     { t: 1, phase: "startup", kind: "bigSyncFs", owner: "pi-core", kb: 10 },
   ]);
-  const rows = freezeDelta(cand, van);
+  const rows = freezeDelta(cand, van, "startup");
   assert.deepEqual(
     rows.map((r) => r.owner),
     ["fx", "pi-core"],
@@ -459,10 +533,14 @@ await new Promise((r) => setTimeout(r, 80));
     qualified.every((b) => b.cpuMs !== null && b.cpuMs >= b.ms * 0.5),
     `qualified gaps are CPU-backed: ${JSON.stringify(qualified)}`,
   );
+  // Banding is a property of each recorded gap, not a hope: a gap below the
+  // gate is never flagged as over it. (Whether the 30 ms loop is observed as
+  // its own 30 ms gap or merged into a neighbour depends on the sampler tick,
+  // which is why the advisory band itself is asserted on synthetic events in
+  // the aggregation tests, where nothing is timing-dependent.)
   assert.ok(
-    blocks.some((b) => b.ms >= 20 && b.ms < BLOCK_GATE_MS) ||
-      blocks.length >= 1,
-    "the short gap is recorded (or merged into a longer one by sampling)",
+    blocks.every((b) => b.overGate === b.ms >= BLOCK_GATE_MS),
+    `overGate must follow ms >= ${BLOCK_GATE_MS}: ${JSON.stringify(blocks)}`,
   );
   assert.ok(events.some((e) => e.kind === "summary"));
 });

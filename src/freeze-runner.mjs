@@ -62,7 +62,10 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {FreezeEvent[]} events
  * @property {string} stderrTail
  * @property {number | null} readyMs first RPC reply, ms after spawn
- * @property {number | null} exitT
+ * @property {number | null} exitT seconds after spawn at which pi exited, null while it stayed up
+ * @property {number | null} exitCode
+ * @property {string | null} exitSignal
+ * @property {boolean} exitedDuringMeasurement pi was gone before the idle tail ended
  * @property {number | null} pid
  * @property {boolean} probed whether the probe announced itself
  * @property {string} outFile
@@ -118,15 +121,24 @@ export async function measureFreeze(spec) {
   let exited = false;
   /** @type {number | null} */
   let exitT = null;
+  /** @type {number | null} */
+  let exitCode = null;
+  /** @type {string | null} */
+  let exitSignal = null;
+  /** @type {boolean} */
+  let exitedDuringMeasurement = false;
   /** @type {Error | null} */
   let spawnError = null;
   child.on("error", (e) => {
     spawnError = e;
     exited = true;
+    exitedDuringMeasurement = true;
   });
-  child.on("exit", () => {
+  child.on("exit", (code, signal) => {
     exited = true;
     exitT = (performance.now() - t0) / 1000;
+    exitCode = code;
+    exitSignal = signal;
   });
   child.stdin?.on("error", () => {});
 
@@ -174,6 +186,10 @@ export async function measureFreeze(spec) {
     // in the idle phase, never mixed into startup.
     const tailEnd = performance.now() + idleMs;
     while (!exited && performance.now() < tailEnd) await sleep(20);
+    // A pi that died during the tail produced a truncated idle phase. That is
+    // reported, never smoothed over: a crash after the first reply would
+    // otherwise leave a normal-looking report.
+    if (exited) exitedDuringMeasurement = true;
   } finally {
     clearInterval(pinger);
     await stopChild(child);
@@ -195,6 +211,9 @@ export async function measureFreeze(spec) {
     stderrTail,
     readyMs,
     exitT,
+    exitCode,
+    exitSignal,
+    exitedDuringMeasurement,
     pid: child.pid ?? null,
     probed: events.some((e) => e.kind === "ready"),
     outFile: spec.outFile,

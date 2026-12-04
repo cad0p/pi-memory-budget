@@ -103,7 +103,9 @@ export async function main(argv) {
           extensions: o.extensions,
           cwd: o.cwd,
           env: o.env,
-          setup: o.setup,
+          // freezeSetup, never the memory run's setup: the same key would
+          // otherwise drive both subcommands' "fresh"
+          setup: o.freezeSetup,
           scenarios: a.scenarios,
           runs: o.runs,
           sessionMb: o.sessionMb,

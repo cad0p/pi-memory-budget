@@ -354,16 +354,44 @@ function run() {
 
   // --- phases ---------------------------------------------------------------
 
+  // The startup phase ends at the first RPC reply, which is a complete JSON
+  // line on stdout. Anything looser is wrong in both directions: a substring
+  // test on a chunk matches content inside an unrelated frame (a session entry
+  // echoed by an extension, a partial line), and closing startup on it would
+  // charge real startup work to idle — the one thing this counter must not do.
+  // Chunks are buffered across writes and every complete line is parsed.
+  let stdoutBuf = Buffer.alloc(0);
   /** @param {unknown} chunk @returns {boolean} */
-  const isRpcResponse = (chunk) =>
-    phase === "startup" &&
-    (typeof chunk === "string"
-      ? chunk.includes('"response"')
-      : Buffer.isBuffer(chunk) && chunk.includes('"response"'));
+  const sawRpcResponse = (chunk) => {
+    if (phase !== "startup") return false;
+    const bytes = Buffer.isBuffer(chunk)
+      ? chunk
+      : chunk instanceof Uint8Array
+        ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : typeof chunk === "string"
+          ? Buffer.from(chunk, "utf8")
+          : null;
+    if (bytes === null) return false;
+    stdoutBuf = Buffer.concat([stdoutBuf, bytes]);
+    // A line that never completes is not a reply; keep the tail bounded.
+    if (stdoutBuf.length > 262144) stdoutBuf = stdoutBuf.subarray(-65536);
+    for (;;) {
+      const nl = stdoutBuf.indexOf(10);
+      if (nl < 0) return false;
+      const line = stdoutBuf.subarray(0, nl).toString("utf8");
+      stdoutBuf = stdoutBuf.subarray(nl + 1);
+      if (!line.includes('"response"')) continue;
+      try {
+        if (JSON.parse(line)?.type === "response") return true;
+      } catch {
+        // a torn or non-JSON line is not a reply
+      }
+    }
+  };
   /** @type {any} */
   const stdout = /** @type {any} */ (process.stdout);
   const stdoutWrite = (/** @type {any[]} */ ...args) => {
-    if (isRpcResponse(args[0])) {
+    if (sawRpcResponse(args[0])) {
       phase = "idle";
       emit({
         kind: "phase",
@@ -413,16 +441,6 @@ function run() {
     return best;
   }
 
-  /** @param {number} start @param {number} end @returns {SyncCall | null} */
-  function recentCall(start, end) {
-    for (let i = recentSync.length - 1; i >= 0; i--) {
-      const c = recentSync[i];
-      if (c.end < start) return null;
-      if (c.start >= start - 1 && c.start <= end) return c;
-    }
-    return null;
-  }
-
   const sampler = setInterval(() => {
     const at = now();
     const ms = at - last;
@@ -435,8 +453,11 @@ function run() {
     if (ms >= BLOCK_ADVISORY_MS) {
       if (blockCount < MAX_BLOCKS) {
         blockCount++;
+        // A block is charged to a sync call only when that call covers at
+        // least half of the gap it is blamed for ("spanning"), which is the
+        // plan's rule. A call that merely ran somewhere recently is not
+        // evidence: an unrelated 2.8 ms read must not claim a 150 ms block.
         const span = spanningCall(last, at);
-        const recent = span ? null : recentCall(last, at);
         const cpu = cpuMs !== null ? number(cpuMs, 1) : null;
         emit({
           kind: "block",
@@ -447,9 +468,9 @@ function run() {
           spanning: span !== null,
           spanKind: span ? span.kind : null,
           spanApi: span ? span.api : null,
-          owner: span ? span.owner : recent ? recent.owner : "any",
-          ownerFrom: span ? "spanning-sync" : recent ? "recent-sync" : "any",
-          callSite: span ? span.callSite : recent ? recent.callSite : null,
+          owner: span ? span.owner : "any",
+          ownerFrom: span ? "spanning-sync" : "none",
+          callSite: span ? span.callSite : null,
           qualified: span !== null || (cpu !== null && cpu >= ms * 0.5),
         });
       } else {

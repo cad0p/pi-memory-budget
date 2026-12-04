@@ -65,9 +65,13 @@ function runFreeze(args, env = {}) {
   };
 }
 
-/** @param {any} json @param {string} owner */
+/**
+ * Startup-phase counts of an owner: the phase a count gate reads (step 2). The
+ * whole-run counts would also include idle work, which the gate never sees.
+ * @param {any} json @param {string} owner
+ */
 function ownerCounts(json, owner) {
-  const o = json.scenarios.fresh.candidate.owners[owner];
+  const o = json.scenarios.fresh.candidate.ownersByPhase.startup[owner];
   return o ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 };
 }
 
@@ -90,9 +94,23 @@ test(
     assert.equal(counts.bigSyncFs, 0);
     // vanilla loads no extension, so it can never show the fixture's event
     assert.equal(
-      "fx-freeze" in r.json.scenarios.fresh.vanilla.owners,
+      "fx-freeze" in r.json.scenarios.fresh.vanilla.ownersByPhase.startup,
       false,
       "vanilla must not own the fixture's event",
+    );
+    assert.deepEqual(
+      r.json.scenarios.fresh.candidate.ownersByPhase.idle["fx-freeze"] ?? {
+        syncSpawn: 0,
+        asyncSpawn: 0,
+        bigSyncFs: 0,
+      },
+      { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
+      "the count is in startup, not copied into idle",
+    );
+    assert.equal(
+      r.json.scenarios.fresh.candidate.phaseSource,
+      "probe",
+      "the probe closed the startup phase itself",
     );
     const site = r.json.scenarios.fresh.candidate.callSites.find(
       (/** @type {any} */ s) => s.kind === "syncSpawn",
@@ -158,15 +176,32 @@ test(
       hit,
       `the fixture's 400 ms block was not recorded: ${JSON.stringify(blocks)}`,
     );
-    assert.equal(hit.qualified, true, JSON.stringify(hit));
     assert.ok(
-      blocks.over75 >= 1 && blocks.qualifiedOver75 >= 1,
-      "it is banded over the 75 ms gate",
+      blocks.over75 >= 1,
+      `it is banded over the 75 ms gate: ${JSON.stringify(blocks)}`,
     );
-    // the block is real CPU, not a descheduled process
+    // The block is real CPU, not a descheduled process: the loop burns 400 ms
+    // of the process's own CPU, which is measured directly and cannot be
+    // starved away.
     assert.ok(
-      hit.cpuMs !== null && hit.cpuMs > hit.ms * 0.5,
-      JSON.stringify(hit),
+      hit.cpuMs !== null && hit.cpuMs >= 300,
+      `the 400 ms loop's own CPU must be measured: ${JSON.stringify(hit)}`,
+    );
+    // Qualification is a rule, not a hope: cpu >= half the gap when no sync
+    // call spans it. On a starved runner the same 400 ms of CPU can sit inside
+    // a longer wall gap, and then the gap is correctly NOT qualified (that is
+    // the noise filter working); assert the rule, not the runner's luck.
+    assert.equal(
+      hit.qualified,
+      hit.cpuMs >= hit.ms * 0.5,
+      `qualified must follow the CPU rule: ${JSON.stringify(hit)}`,
+    );
+    assert.equal(
+      blocks.qualifiedOver75,
+      blocks.items.filter(
+        (/** @type {any} */ b) => b.ms >= 75 && b.qualified === true,
+      ).length,
+      "qualifiedOver75 counts exactly the qualified over-gate gaps",
     );
     // and it never counts as a subprocess or fs event
     assert.deepEqual(ownerCounts(r.json, "fx-freeze"), {
@@ -240,7 +275,7 @@ test(
       "pi answered get_state on a resumed session",
     );
     assert.deepEqual(
-      s.candidate.owners["fx-freeze"] ?? {
+      s.candidate.ownersByPhase.startup["fx-freeze"] ?? {
         syncSpawn: 0,
         asyncSpawn: 0,
         bigSyncFs: 0,

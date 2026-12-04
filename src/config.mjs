@@ -6,6 +6,7 @@ import { UsageError } from "./args.mjs";
 import { resolveBudgets } from "./budget.mjs";
 import { CASES, DEFAULT_CASES, isCase } from "./cases.mjs";
 import { FIXTURE_SHAPES } from "./fixture.mjs";
+import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
 
 /**
  * @typedef {object} ConfigFile
@@ -16,6 +17,10 @@ import { FIXTURE_SHAPES } from "./fixture.mjs";
  * @property {string} [cwd]
  * @property {Record<string, string>} [env]
  * @property {string | Record<string, string>} [setup] shell command, or case name ("*" for all) -> command
+ * @property {string | Record<string, string>} [freezeSetup] the same for freeze
+ *   scenarios ("fresh", "resume", "*"). A separate key, not a shared one: the
+ *   two subcommands have different phases, and a hook written for the memory
+ *   run's `fresh` must not silently run for the freeze run's `fresh`.
  * @property {number} [runs]
  * @property {number} [window]
  * @property {number} [steadySeconds]
@@ -39,6 +44,7 @@ const KNOWN = new Set([
   "cwd",
   "env",
   "setup",
+  "freezeSetup",
   "runs",
   "window",
   "steadySeconds",
@@ -88,6 +94,7 @@ export function loadConfigFile(file) {
  * @property {string} cwd absolute
  * @property {Record<string, string>} env
  * @property {Record<string, string>} setup case -> command ("*" = every case)
+ * @property {Record<string, string>} freezeSetup freeze scenario -> command ("*" = every scenario)
  * @property {number} runs
  * @property {number} window
  * @property {number} steadySeconds
@@ -157,6 +164,17 @@ export function resolveOptions(cli, tmpdir, defaults = {}) {
         `setup key "${k}" must be "*" or one of ${CASES.join(", ")}`,
       );
   }
+  /** @type {Record<string, string>} */
+  const freezeSetup =
+    typeof cfg.freezeSetup === "string"
+      ? { "*": cfg.freezeSetup }
+      : { ...(cfg.freezeSetup ?? {}) };
+  for (const k of Object.keys(freezeSetup)) {
+    if (k !== "*" && !isFreezeScenario(k))
+      throw new UsageError(
+        `freezeSetup key "${k}" must be "*" or one of ${FREEZE_SCENARIOS.join(", ")}`,
+      );
+  }
   const cases = cli.cases ?? cfg.cases ?? [...DEFAULT_CASES];
   const bad = cases.filter((c) => !isCase(c));
   if (bad.length)
@@ -180,6 +198,7 @@ export function resolveOptions(cli, tmpdir, defaults = {}) {
     cwd,
     env,
     setup,
+    freezeSetup,
     runs: cli.runs ?? cfg.runs ?? defaults.runs ?? 3,
     window: cli.window ?? cfg.window ?? 30,
     steadySeconds: cli.steadySeconds ?? cfg.steadySeconds ?? 10,

@@ -57,9 +57,16 @@ const MAX_BLOCK_ITEMS = 50;
  * @property {Counts} startup counters in the startup phase
  * @property {Counts} idle counters after the first RPC reply
  * @property {Record<string, Counts>} owners counts per owner over the whole run
+ * @property {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} ownersByPhase
+ *   per owner and phase: the startup table is what a count gate reads, the
+ *   idle one is reported only
+ * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
  * @property {{ over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
  */
+
+/** One row of a per-phase candidate-minus-vanilla comparison.
+ * @typedef {{ owner: string, phase: string, candidate: Counts, vanilla: Counts, delta: Counts }} FreezeDeltaRow */
 
 /** @returns {Counts} */
 function zero() {
@@ -67,17 +74,29 @@ function zero() {
 }
 
 /**
+ * @typedef {object} RunExit
+ * @property {number | null} exitT seconds after spawn at which pi exited, null while it was still up
+ * @property {number | null} code
+ * @property {string | null} signal
+ * @property {boolean} exitedDuringMeasurement pi was gone before the idle tail ended
+ */
+
+/**
+ * The phase of an event is the phase the probe stamped on it. There is no
+ * runner-side fallback cut: the runner's clock (spawn) and the probe's clock
+ * (process start) differ by node's own boot, so a cut made across the two
+ * charges idle work to startup, silently, which is the reverse of what a gate
+ * needs. When the probe never saw the reply every event stays in startup and
+ * `phaseSource` says `none`, so the counts read as the upper bound they are.
  * @param {FreezeEvent[]} events
- * @param {{ idleCutMs?: number | null }} [opts] idleCutMs: the runner's own
- *   measurement of when the first RPC reply arrived. It is the fallback for
- *   closing the startup phase when the probe did not see the reply (a pi build
- *   that writes RPC to fd 1 through fs instead of process.stdout would leave
- *   the probe's phase on `startup` for ever and charge idle work to startup).
+ * @param {{ run?: RunExit | null }} [opts]
  * @returns {FreezeSummary}
  */
 export function summarizeFreeze(events, opts = {}) {
   /** @type {Record<string, Counts>} */
   const owners = {};
+  /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
+  const ownersByPhase = { startup: {}, idle: {} };
   const total = zero();
   const startup = zero();
   const idle = zero();
@@ -90,14 +109,9 @@ export function summarizeFreeze(events, opts = {}) {
   let startupMs = null;
   let pid = null;
   let probeReady = false;
-  let phaseSource = /** @type {"probe" | "runner" | "none"} */ ("none");
+  let phaseSource = /** @type {"probe" | "none"} */ ("none");
   /** @param {FreezeEvent} e @returns {"startup" | "idle"} */
-  const phaseOf = (e) => {
-    if (e.phase === "idle") return "idle";
-    if (phaseSource === "probe") return "startup";
-    const cut = opts.idleCutMs;
-    return typeof cut === "number" && e.t > cut ? "idle" : "startup";
-  };
+  const phaseOf = (e) => (e.phase === "idle" ? "idle" : "startup");
   for (const e of events) {
     if (e.kind === "ready") {
       probeReady = true;
@@ -143,6 +157,13 @@ export function summarizeFreeze(events, opts = {}) {
     bucket[which] += 1;
     total[which] += 1;
     const phase = phaseOf(e);
+    const byPhase = ownersByPhase[phase];
+    let phaseBucket = byPhase[owner];
+    if (!phaseBucket) {
+      phaseBucket = zero();
+      byPhase[owner] = phaseBucket;
+    }
+    phaseBucket[which] += 1;
     if (phase === "startup") startup[which] += 1;
     else idle[which] += 1;
     const key = `${owner}\u0000${which}\u0000${phase}\u0000${e.callSite ?? ""}`;
@@ -165,10 +186,6 @@ export function summarizeFreeze(events, opts = {}) {
     site.totalMs += e.ms ?? 0;
     site.maxKb = Math.max(site.maxKb, e.kb ?? 0);
   }
-  if (phaseSource === "none" && typeof opts.idleCutMs === "number") {
-    phaseSource = "runner";
-    startupMs = opts.idleCutMs;
-  }
   blocks.sort((a, b) => b.ms - a.ms);
   return {
     probeReady,
@@ -181,6 +198,8 @@ export function summarizeFreeze(events, opts = {}) {
     startup,
     idle,
     owners,
+    ownersByPhase,
+    run: opts.run ?? null,
     callSites: [...sites.values()].sort(
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
@@ -201,23 +220,31 @@ export function summarizeFreeze(events, opts = {}) {
  * Candidate minus vanilla, per owner and counter, over the owners present in
  * either run. A vanilla-only owner (pi's own code changing) shows as negative
  * and is reported, never gated.
+ *
+ * The phase is required, not defaulted: a gate reads one phase, and the phase
+ * whose counts are being subtracted must be visible at the call site rather
+ * than implied by whatever the summary happened to hold.
  * @param {FreezeSummary} candidate
  * @param {FreezeSummary} vanilla
- * @returns {{ owner: string, candidate: Counts, vanilla: Counts, delta: Counts }[]}
+ * @param {"startup" | "idle" | "total"} phase
+ * @returns {FreezeDeltaRow[]}
  */
-export function freezeDelta(candidate, vanilla) {
+export function freezeDelta(candidate, vanilla, phase) {
+  /** @param {FreezeSummary} s @returns {Record<string, Counts>} */
+  const side = (s) =>
+    phase === "total" ? s.owners : (s.ownersByPhase?.[phase] ?? {});
+  const cSide = side(candidate);
+  const vSide = side(vanilla);
   /** @type {Set<string>} */
-  const names = new Set([
-    ...Object.keys(candidate.owners),
-    ...Object.keys(vanilla.owners),
-  ]);
+  const names = new Set([...Object.keys(cSide), ...Object.keys(vSide)]);
   return [...names]
     .sort((a, b) => order(a) - order(b) || a.localeCompare(b))
     .map((owner) => {
-      const c = candidate.owners[owner] ?? zero();
-      const v = vanilla.owners[owner] ?? zero();
+      const c = cSide[owner] ?? zero();
+      const v = vSide[owner] ?? zero();
       return {
         owner,
+        phase,
         candidate: { ...c },
         vanilla: { ...v },
         delta: {
@@ -257,6 +284,24 @@ export function medianSummary(runs) {
       ),
     );
   }
+  /** @type {{ startup: Record<string, Counts>, idle: Record<string, Counts> }} */
+  const ownersByPhase = { startup: {}, idle: {} };
+  for (const phase of /** @type {const} */ (["startup", "idle"])) {
+    for (const name of new Set(
+      use.flatMap((r) => Object.keys(r.ownersByPhase?.[phase] ?? {})),
+    )) {
+      ownersByPhase[phase][name] = medianCounts(
+        use.map(
+          (r) =>
+            r.ownersByPhase?.[phase]?.[name] ?? {
+              syncSpawn: 0,
+              asyncSpawn: 0,
+              bigSyncFs: 0,
+            },
+        ),
+      );
+    }
+  }
   const med = (/** @type {(r: FreezeSummary) => number} */ f) =>
     medianOf(use.map(f));
   return {
@@ -270,6 +315,10 @@ export function medianSummary(runs) {
     startup: medianCounts(use.map((r) => r.startup)),
     idle: medianCounts(use.map((r) => r.idle)),
     owners,
+    ownersByPhase,
+    // How pi ended is a fact about one process, not a median: keep the last
+    // run's, which is the one whose idle tail was cut short if any was.
+    run: use[use.length - 1].run ?? null,
     callSites: medianCallSites(use),
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so

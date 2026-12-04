@@ -22,7 +22,10 @@ import { runSetup } from "./setup.mjs";
  * @property {string[]} extensions absolute
  * @property {string} cwd
  * @property {Record<string, string>} env
- * @property {Record<string, string>} setup case -> command ("*" = every case)
+ * @property {Record<string, string>} setup scenario -> command ("*" = every scenario)
+ *   freeze scenarios only: the memory run's setup keys are its own, so a
+ *   setup.fresh written for the memory run cannot silently drive a freeze
+ *   scenario, and a resume-only hook is expressible
  * @property {("fresh" | "resume")[]} scenarios
  * @property {number} runs
  * @property {number} sessionMb
@@ -45,7 +48,9 @@ import { runSetup } from "./setup.mjs";
 /**
  * @typedef {object} FreezeResult
  * @property {Record<string, { candidate: import("./freeze.mjs").FreezeSummary, vanilla: import("./freeze.mjs").FreezeSummary, runs: { candidate: import("./freeze.mjs").FreezeSummary[], vanilla: import("./freeze.mjs").FreezeSummary[] } }>} scenarios
- * @property {Record<string, ReturnType<typeof freezeDelta>>} deltas
+ * @property {Record<string, { startup: ReturnType<typeof freezeDelta>, idle: ReturnType<typeof freezeDelta> }>} deltas
+ *   per phase. The startup delta is what a count gate reads; the idle one is
+ *   reported, because background work that lands there is not a freeze.
  * @property {Record<string, unknown>} meta
  */
 
@@ -139,7 +144,22 @@ export async function runFreeze(o, hooks = {}) {
             sampleMs: o.sampleMs,
             extraArgs: o.piArgs,
           });
-          const s = summarizeFreeze(r.events, { idleCutMs: r.readyMs });
+          const s = summarizeFreeze(r.events, {
+            run: {
+              exitT: r.exitT,
+              code: r.exitCode,
+              signal: r.exitSignal,
+              exitedDuringMeasurement: r.exitedDuringMeasurement,
+            },
+          });
+          if (s.phaseSource === "none")
+            log(
+              "  warning: the probe never saw an RPC reply; every event stays in the startup phase, so those counts are an upper bound",
+            );
+          if (r.exitedDuringMeasurement)
+            log(
+              `  warning: pi exited ${r.exitT === null ? "" : `after ${(r.exitT * 1000).toFixed(0)} ms `}(code ${String(r.exitCode)}, signal ${String(r.exitSignal)}) before the idle tail ended: the idle phase is truncated`,
+            );
           if (!s.probeReady) {
             throw new Error(
               `the freeze probe did not load in the ${name} run of ${scenario}: no probe event, so no count can be trusted\n${r.stderrTail}`,
@@ -162,10 +182,14 @@ export async function runFreeze(o, hooks = {}) {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
 
-  /** @type {Record<string, ReturnType<typeof freezeDelta>>} */
+  /** @type {FreezeResult["deltas"]} */
   const deltas = {};
-  for (const [scenario, s] of Object.entries(scenarios))
-    deltas[scenario] = freezeDelta(s.candidate, s.vanilla);
+  for (const [scenario, s] of Object.entries(scenarios)) {
+    deltas[scenario] = {
+      startup: freezeDelta(s.candidate, s.vanilla, "startup"),
+      idle: freezeDelta(s.candidate, s.vanilla, "idle"),
+    };
+  }
 
   const meta = {
     piVersion: version,
