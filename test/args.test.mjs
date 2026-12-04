@@ -226,6 +226,35 @@ test("resolveOptions: needs an extension; bad config keys and bad waivers are re
         resolveOptions(parseRunArgs(["--extension", "a", "--config", f]), "/t"),
       /setup key/,
     );
+    // The two hook maps are separate on purpose. A memory case name in
+    // freezeSetup is refused, and a freeze scenario name in setup is refused:
+    // a hook written for one subcommand must never silently drive the other's
+    // same-named phase.
+    fs.writeFileSync(f, JSON.stringify({ freezeSetup: { long: "x" } }));
+    assert.throws(
+      () =>
+        resolveOptions(parseRunArgs(["--extension", "a", "--config", f]), "/t"),
+      /freezeSetup key "long" must be "\*" or one of fresh, resume/,
+    );
+    fs.writeFileSync(f, JSON.stringify({ setup: { resume: "x" } }));
+    assert.throws(
+      () =>
+        resolveOptions(parseRunArgs(["--extension", "a", "--config", f]), "/t"),
+      /setup key "resume"/,
+    );
+    fs.writeFileSync(
+      f,
+      JSON.stringify({
+        setup: { fresh: "mem.sh" },
+        freezeSetup: { resume: "fix.sh", "*": "all.sh" },
+      }),
+    );
+    const o = resolveOptions(
+      parseRunArgs(["--extension", "a", "--config", f]),
+      "/t",
+    );
+    assert.deepEqual(o.setup, { fresh: "mem.sh" });
+    assert.deepEqual(o.freezeSetup, { resume: "fix.sh", "*": "all.sh" });
     assert.throws(
       () =>
         resolveOptions(

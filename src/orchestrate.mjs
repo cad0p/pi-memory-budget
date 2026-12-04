@@ -1,7 +1,6 @@
 // Runs the (configuration x case x run) matrix sequentially: never more than
 // one pi process at a time.
 
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,34 +10,13 @@ import { ensureFixture } from "./fixture.mjs";
 import { GC_HARNESS, piVersion, resolvePi } from "./pi.mjs";
 import { hasSmaps, measurePlatform } from "./platform.mjs";
 import { measureRun } from "./runner.mjs";
+import { runSetup } from "./setup.mjs";
 
 /**
  * @typedef {object} Hooks
  * @property {(msg: string) => void} [log]
  * @property {typeof measureRun} [measure] injectable for tests
  */
-
-/**
- * @param {string} command
- * @param {string} cwd
- * @param {NodeJS.ProcessEnv} env
- * @returns {Promise<void>}
- */
-function runSetup(command, cwd, env) {
-  return new Promise((resolve, reject) => {
-    const p = spawn("sh", ["-c", command], {
-      cwd,
-      env,
-      stdio: ["ignore", "inherit", "inherit"],
-    });
-    p.on("error", reject);
-    p.on("exit", (code) =>
-      code === 0
-        ? resolve()
-        : reject(new Error(`setup command failed (exit ${code}): ${command}`)),
-    );
-  });
-}
 
 /**
  * @param {import("./config.mjs").ResolvedOptions} o

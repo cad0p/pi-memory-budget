@@ -3,11 +3,13 @@
 import { parseArgs } from "node:util";
 import { CASES, isCase } from "./cases.mjs";
 import { FIXTURE_SHAPES } from "./fixture.mjs";
+import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
 
 export const USAGE = `pi-memory-budget: memory budgets for pi extensions
 
 Usage:
   pi-memory-budget run [--extension <path>] [options]
+  pi-memory-budget freeze [--extension <path>] [options]
   pi-memory-budget fixture --mb <n> --out <file.jsonl> [--seed <n>] [--shape <default|rewound|compacted>]
 
 run options:
@@ -47,6 +49,31 @@ Checks read deduplicated RSS on Linux (shared file-backed pages counted once acr
 the process tree). Platforms without /proc/<pid>/smaps (macOS) cannot compute it:
 there the checks are REPORT-ONLY and the exit code is 0 unless the run itself failed
 (2). Pass/fail comes from the Linux run.
+
+freeze options (report-only in this step, no gate, no nonzero exit for counts):
+  --extension <path>           extension under test (repeatable, passed to pi as -e)
+  --config <budget.json>       extensions, cwd, env, setup hooks, pi, session size
+  --cwd <dir>                  working directory of pi (default: current directory)
+  --scenarios <list>           comma-separated subset of fresh,resume (default both)
+  --runs <n>                   runs per configuration (default 1; counts are deterministic)
+  --idle-ms <ms>               idle tail after the first RPC reply (default 2000)
+  --session-mb <n>             size of the resumed session fixture in MiB (default 200)
+  --big-fs-kb <n>              synchronous fs size threshold in KiB (default 256)
+  --sample-ms <ms>             event-loop sampler interval (default 10)
+  --seed <n>                   fixture seed (default 1)
+  --shape <shape>              fixture shape of the resumed session (default default)
+  --pi <cmd>, --pi-arg <arg>   pi command and extra arguments
+  --env K=V                    extra environment variable for every pi process (repeatable)
+  --report <file.md>, --json <file.json>, --fixtures-dir <dir>
+  --quiet                      no progress output on stderr
+
+freeze counts, per owner and per phase: sync subprocesses on the main thread
+(spawnSync/execSync/execFileSync), async subprocesses started, and synchronous
+fs reads/writes at or above --big-fs-kb. It also samples the event loop: gaps
+over 75 ms qualified by main-thread CPU or a spanning sync call are recorded for
+the gate that lands in a later step, and 20-75 ms gaps are advisory. Exit code:
+0 report written, 2 usage or runtime error (including a probe that did not
+load).
 `;
 
 /**
@@ -97,6 +124,117 @@ function num(v, name, rule = {}) {
 }
 
 export class UsageError extends Error {}
+
+/**
+ * @typedef {object} FreezeArgs
+ * @property {string[]} extensions
+ * @property {string | undefined} config
+ * @property {string | undefined} cwd
+ * @property {string[]} env
+ * @property {number | undefined} runs
+ * @property {number | undefined} sessionMb
+ * @property {number | undefined} seed
+ * @property {import("./fixture.mjs").FixtureShape | undefined} shape
+ * @property {string | undefined} pi
+ * @property {string[]} piArgs
+ * @property {string | undefined} report
+ * @property {string | undefined} json
+ * @property {string | undefined} fixturesDir
+ * @property {boolean} quiet
+ * @property {boolean} help
+ * @property {("fresh" | "resume")[]} scenarios
+ * @property {number} idleMs
+ * @property {number} bigFsKb
+ * @property {number} sampleMs
+ */
+
+/**
+ * @param {string[]} argv arguments after the "freeze" subcommand
+ * @returns {FreezeArgs}
+ */
+export function parseFreezeArgs(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: argv,
+      allowPositionals: false,
+      options: {
+        extension: { type: "string", multiple: true },
+        config: { type: "string" },
+        cwd: { type: "string" },
+        env: { type: "string", multiple: true },
+        scenarios: { type: "string" },
+        runs: { type: "string" },
+        "idle-ms": { type: "string" },
+        "session-mb": { type: "string" },
+        "big-fs-kb": { type: "string" },
+        "sample-ms": { type: "string" },
+        seed: { type: "string" },
+        shape: { type: "string" },
+        pi: { type: "string" },
+        "pi-arg": { type: "string", multiple: true },
+        report: { type: "string" },
+        json: { type: "string" },
+        "fixtures-dir": { type: "string" },
+        quiet: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+  } catch (e) {
+    throw new UsageError(e instanceof Error ? e.message : String(e));
+  }
+  const v = parsed.values;
+  let scenarios = [...FREEZE_SCENARIOS];
+  if (v.scenarios !== undefined) {
+    scenarios = v.scenarios
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const bad = scenarios.filter((s) => !isFreezeScenario(s));
+    if (bad.length || scenarios.length === 0) {
+      throw new UsageError(
+        `--scenarios must be a comma-separated subset of ${FREEZE_SCENARIOS.join(",")}, got "${v.scenarios}"`,
+      );
+    }
+  }
+  for (const e of v.env ?? []) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(e))
+      throw new UsageError(`--env expects K=V, got "${e}"`);
+  }
+  if (
+    v.shape !== undefined &&
+    !FIXTURE_SHAPES.includes(
+      /** @type {import("./fixture.mjs").FixtureShape} */ (v.shape),
+    )
+  ) {
+    throw new UsageError(
+      `--shape must be one of ${FIXTURE_SHAPES.join(",")}, got "${v.shape}"`,
+    );
+  }
+  return {
+    extensions: v.extension ?? [],
+    config: v.config,
+    cwd: v.cwd,
+    env: v.env ?? [],
+    runs: num(v.runs, "runs", { min: 1, integer: true }),
+    sessionMb: num(v["session-mb"], "session-mb", { min: 1 }),
+    seed: num(v.seed, "seed", { integer: true }),
+    shape: /** @type {import("./fixture.mjs").FixtureShape | undefined} */ (
+      v.shape
+    ),
+    pi: v.pi,
+    piArgs: v["pi-arg"] ?? [],
+    report: v.report,
+    json: v.json,
+    fixturesDir: v["fixtures-dir"],
+    quiet: v.quiet ?? false,
+    help: v.help ?? false,
+    scenarios: /** @type {("fresh" | "resume")[]} */ (scenarios),
+    idleMs: num(v["idle-ms"], "idle-ms", { min: 100 }) ?? 2000,
+    bigFsKb: num(v["big-fs-kb"], "big-fs-kb", { min: 1 }) ?? 256,
+    sampleMs: num(v["sample-ms"], "sample-ms", { min: 1 }) ?? 10,
+  };
+}
 
 /**
  * @param {string[]} argv arguments after the "run" subcommand

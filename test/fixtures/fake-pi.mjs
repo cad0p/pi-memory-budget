@@ -27,6 +27,8 @@ if (process.env.FAKE_PI_LOG) {
       cwd: process.cwd(),
       env: process.env.FAKE_PI_ENV_PROBE ?? null,
       nodeOptions: process.env.NODE_OPTIONS ?? null,
+      structural: process.env.FAKE_PI_STRUCTURAL ?? null,
+      freezeToken: process.env.PMB_FREEZE_TOKEN,
       offline: process.env.PI_OFFLINE ?? null,
       gcExposed: typeof globalThis.gc === "function",
       held: held.length,

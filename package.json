@@ -45,7 +45,7 @@
     "lint:fix": "biome check --write src test",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.mjs",
-    "test:e2e": "PMB_E2E=1 node --test test/e2e.test.mjs"
+    "test:e2e": "PMB_E2E=1 node --test test/e2e.test.mjs test/freeze-e2e.test.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.3.14",

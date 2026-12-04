@@ -1,0 +1,298 @@
+// End-to-end tests for `pi-memory-budget freeze` against a real pi. Skipped
+// unless PMB_E2E=1 (CI sets it); they need @earendil-works/pi-coding-agent in
+// node_modules (devDependency).
+//
+// Each fixture under test/fixtures/freeze violates exactly one counted class,
+// so a count of 0 for a clean fixture and a count of 1 for the violating one
+// prove the counter is not vacuous.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const cli = path.join(root, "src", "cli.mjs");
+const skip =
+  process.env.PMB_E2E !== "1"
+    ? "set PMB_E2E=1 to run (needs pi in node_modules)"
+    : false;
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-freeze-e2e-"));
+process.on("exit", () => fs.rmSync(dir, { recursive: true, force: true }));
+const fixtures = path.join(dir, "fixtures");
+const fx = (/** @type {string} */ n) =>
+  path.join(root, "test", "fixtures", "freeze", n);
+
+/**
+ * @param {string[]} args
+ * @param {Record<string, string>} [env]
+ * @returns {{ status: number | null, json: any, md: string, stderr: string }}
+ */
+function runFreeze(args, env = {}) {
+  const json = path.join(dir, `r-${Math.random().toString(36).slice(2)}.json`);
+  const report = json.replace(/\.json$/, ".md");
+  const r = spawnSync(
+    process.execPath,
+    [
+      cli,
+      "freeze",
+      "--cwd",
+      root,
+      "--fixtures-dir",
+      fixtures,
+      "--scenarios",
+      "fresh",
+      "--runs",
+      "1",
+      "--json",
+      json,
+      "--report",
+      report,
+      ...args,
+    ],
+    { encoding: "utf8", timeout: 600000, env: { ...process.env, ...env } },
+  );
+  const out = fs.existsSync(json)
+    ? JSON.parse(fs.readFileSync(json, "utf8"))
+    : null;
+  return {
+    status: r.status,
+    json: out,
+    md: fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "",
+    stderr: r.stderr,
+  };
+}
+
+/**
+ * Startup-phase counts of an owner: the phase a count gate reads (step 2). The
+ * whole-run counts would also include idle work, which the gate never sees.
+ * @param {any} json @param {string} owner
+ */
+function ownerCounts(json, owner) {
+  const o = json.scenarios.fresh.candidate.ownersByPhase.startup[owner];
+  return o ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 };
+}
+
+test(
+  "a TypeScript extension calling execSync in session_start is counted as syncSpawn",
+  { skip, timeout: 600000 },
+  () => {
+    const r = runFreeze(["--extension", fx("ext-sync.ts")]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.match(r.md, /^## Freeze check: REPORT-ONLY/);
+    assert.equal(r.json.schema, "pi-memory-budget/freeze/1");
+    assert.equal(r.json.reportOnly, true);
+    const counts = ownerCounts(r.json, "fx-freeze");
+    assert.equal(
+      counts.syncSpawn,
+      1,
+      `one execSync in session_start must count exactly once: ${JSON.stringify(r.json.scenarios.fresh.candidate.owners)}\n${r.md}`,
+    );
+    assert.equal(counts.asyncSpawn, 0);
+    assert.equal(counts.bigSyncFs, 0);
+    // vanilla loads no extension, so it can never show the fixture's event
+    assert.equal(
+      "fx-freeze" in r.json.scenarios.fresh.vanilla.ownersByPhase.startup,
+      false,
+      "vanilla must not own the fixture's event",
+    );
+    assert.deepEqual(
+      r.json.scenarios.fresh.candidate.ownersByPhase.idle["fx-freeze"] ?? {
+        syncSpawn: 0,
+        asyncSpawn: 0,
+        bigSyncFs: 0,
+      },
+      { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
+      "the count is in startup, not copied into idle",
+    );
+    assert.equal(
+      r.json.scenarios.fresh.candidate.phaseSource,
+      "probe",
+      "the probe closed the startup phase itself",
+    );
+    const site = r.json.scenarios.fresh.candidate.callSites.find(
+      (/** @type {any} */ s) => s.kind === "syncSpawn",
+    );
+    assert.match(String(site.callSite), /ext-sync\.ts:\d+:\d+$/);
+    assert.equal(site.phase, "startup", "the count is in the startup phase");
+    assert.match(r.md, /\| fx-freeze \| 1 \(\+1\) \/ 0 \|/);
+  },
+);
+
+test(
+  "an async subprocess in session_start is counted as asyncSpawn",
+  { skip, timeout: 600000 },
+  () => {
+    const r = runFreeze(["--extension", fx("ext-async.js")]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    const counts = ownerCounts(r.json, "fx-freeze");
+    assert.equal(counts.asyncSpawn, 1, JSON.stringify(counts));
+    assert.equal(counts.syncSpawn, 0);
+    // async spawns publish nothing in the sync family and vice versa
+    assert.equal(counts.bigSyncFs, 0);
+  },
+);
+
+test(
+  "a 2 MiB writeFileSync and its read back are counted, a 64 KiB one is not",
+  { skip, timeout: 600000 },
+  () => {
+    const big = runFreeze(["--extension", fx("ext-bigfs.js")]);
+    assert.equal(big.status, 0, `${big.stderr}\n${big.md}`);
+    const counts = ownerCounts(big.json, "fx-freeze");
+    assert.equal(
+      counts.bigSyncFs,
+      2,
+      `write + read above the threshold: ${JSON.stringify(counts)}`,
+    );
+    const kb = big.json.scenarios.fresh.candidate.callSites
+      .filter((/** @type {any} */ s) => s.owner === "fx-freeze")
+      .map((/** @type {any} */ s) => s.maxKb);
+    assert.ok(
+      kb.every((/** @type {number} */ k) => k >= 2048 && k < 2100),
+      `each event carries its own size: ${JSON.stringify(kb)}`,
+    );
+    const small = runFreeze(["--extension", fx("ext-smallfs.js")]);
+    assert.equal(small.status, 0, `${small.stderr}\n${small.md}`);
+    assert.deepEqual(
+      ownerCounts(small.json, "fx-freeze"),
+      { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
+      "under the threshold nothing is counted",
+    );
+  },
+);
+
+test(
+  "a 400 ms main-thread busy loop shows up as a qualified block over the gate",
+  { skip, timeout: 600000 },
+  () => {
+    const r = runFreeze(["--extension", fx("ext-busy.js")]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    const blocks = r.json.scenarios.fresh.candidate.blocks;
+    const hit = blocks.items.find((/** @type {any} */ b) => b.ms >= 300);
+    assert.ok(
+      hit,
+      `the fixture's 400 ms block was not recorded: ${JSON.stringify(blocks)}`,
+    );
+    assert.ok(
+      blocks.over75 >= 1,
+      `it is banded over the 75 ms gate: ${JSON.stringify(blocks)}`,
+    );
+    // The block is real CPU, not a descheduled process: the loop burns 400 ms
+    // of the process's own CPU, which is measured directly and cannot be
+    // starved away.
+    assert.ok(
+      hit.cpuMs !== null && hit.cpuMs >= 300,
+      `the 400 ms loop's own CPU must be measured: ${JSON.stringify(hit)}`,
+    );
+    // Qualification is a rule, not a hope: cpu >= half the gap when no sync
+    // call spans it. On a starved runner the same 400 ms of CPU can sit inside
+    // a longer wall gap, and then the gap is correctly NOT qualified (that is
+    // the noise filter working); assert the rule, not the runner's luck.
+    assert.equal(
+      hit.qualified,
+      hit.cpuMs >= hit.ms * 0.5,
+      `qualified must follow the CPU rule: ${JSON.stringify(hit)}`,
+    );
+    assert.equal(
+      blocks.qualifiedOver75,
+      blocks.items.filter(
+        (/** @type {any} */ b) => b.ms >= 75 && b.qualified === true,
+      ).length,
+      "qualifiedOver75 counts exactly the qualified over-gate gaps",
+    );
+    // and it never counts as a subprocess or fs event
+    assert.deepEqual(ownerCounts(r.json, "fx-freeze"), {
+      syncSpawn: 0,
+      asyncSpawn: 0,
+      bigSyncFs: 0,
+    });
+  },
+);
+
+test(
+  "a fixture with no offending work counts nothing",
+  { skip, timeout: 600000 },
+  () => {
+    const r = runFreeze(["--extension", fx("ext-clean.js")]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(ownerCounts(r.json, "fx-freeze"), {
+      syncSpawn: 0,
+      asyncSpawn: 0,
+      bigSyncFs: 0,
+    });
+    assert.match(
+      r.md,
+      /No sync subprocess, async subprocess or large sync fs operation was counted/,
+    );
+  },
+);
+
+test(
+  "a node child of the measured pi is not probed",
+  { skip, timeout: 600000 },
+  () => {
+    const childProbe = path.join(dir, "child-probe.json");
+    const r = runFreeze(["--extension", fx("ext-child-env.js")], {
+      PMB_TEST_CHILD_PROBE: childProbe,
+    });
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.ok(
+      fs.existsSync(childProbe),
+      `the fixture never wrote its child's view: ${r.stderr}`,
+    );
+    const seen = JSON.parse(fs.readFileSync(childProbe, "utf8"));
+    assert.deepEqual(
+      seen,
+      { token: false, out: false },
+      "the one-shot token is gone before the child starts, so it cannot arm the probe",
+    );
+    // the child's spawn is still counted in the parent
+    assert.equal(ownerCounts(r.json, "fx-freeze").asyncSpawn, 1);
+  },
+);
+
+test(
+  "the resume scenario loads a generated session and counts nothing by itself",
+  { skip, timeout: 900000 },
+  () => {
+    const r = runFreeze([
+      "--extension",
+      fx("ext-clean.js"),
+      "--scenarios",
+      "resume",
+      "--session-mb",
+      "20",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.deepEqual(r.json.meta.scenarios, ["resume"]);
+    const s = r.json.scenarios.resume;
+    assert.ok(s, "the resume scenario ran");
+    assert.ok(
+      s.candidate.startupMs !== null && s.candidate.startupMs > 0,
+      "pi answered get_state on a resumed session",
+    );
+    assert.deepEqual(
+      s.candidate.ownersByPhase.startup["fx-freeze"] ?? {
+        syncSpawn: 0,
+        asyncSpawn: 0,
+        bigSyncFs: 0,
+      },
+      { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
+      "a clean extension adds no sync subprocess on a 20 MB session",
+    );
+  },
+);
+
+test("no pi process is left behind by a freeze run", { skip }, () => {
+  const ps = spawnSync("ps", ["-A", "-o", "args="], {
+    encoding: "utf8",
+  }).stdout;
+  assert.equal(
+    ps.split("\n").some((l) => l.includes(root) && l.includes("--mode rpc")),
+    false,
+    "orphan pi process",
+  );
+});
