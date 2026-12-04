@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - Count identical rewrites and long-lived timers (closes #20) ([#25](https://github.com/cad0p/pi-memory-budget/pull/25))
 - Count provider registrations, model snapshot rebuilds and module evaluations (closes #21) ([#26](https://github.com/cad0p/pi-memory-budget/pull/26))
 - Drive reload, shutdown and timer phases as freeze scenarios (closes #22) ([#27](https://github.com/cad0p/pi-memory-budget/pull/27))
+- Answer freeze turns with a scripted provider and drive a child (closes #23) ([#28](https://github.com/cad0p/pi-memory-budget/pull/28))
 
 ### 🐛 Bug Fixes
 
