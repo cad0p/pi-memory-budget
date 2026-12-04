@@ -17,6 +17,7 @@ import cp from "node:child_process";
 import diagnosticsChannel from "node:diagnostics_channel";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import vm from "node:vm";
 import { isMainThread } from "node:worker_threads";
 
 const TOKEN_VAR = "PMB_FREEZE_TOKEN";
@@ -382,6 +383,94 @@ function run() {
         ms: number(now() - start, 2),
       });
     });
+
+  // --- C7: extension module evaluations ------------------------------------
+
+  /**
+   * One evaluation of a module inside an extension root. The first evaluation
+   * of a file is a moduleEvals event; every later one is also a
+   * moduleReEvals event, which is the never-acceptable class (pi's loader
+   * caches one cwd, so a second child re-evaluates the whole set).
+   */
+  const evaluated = new Map();
+  /** @param {string} file @param {string} api */
+  function countModuleEval(file, api) {
+    const root = matchRoot(file, extRoots);
+    if (!root) return;
+    const previous = evaluated.get(file) ?? 0;
+    evaluated.set(file, previous + 1);
+    emit({
+      kind: "moduleEvals",
+      api,
+      owner: root.id,
+      callSite: file,
+      path: file,
+    });
+    if (previous > 0)
+      emit({
+        kind: "moduleReEvals",
+        api,
+        owner: root.id,
+        callSite: file,
+        path: file,
+      });
+  }
+
+  // jiti evaluates transpiled .ts and ESM-syntax files through
+  // vm.runInThisContext; wrapping it catches the path the module channels do
+  // not see. Plain .js goes through node's own loader and publishes there.
+  const vmModule = /** @type {Record<string, any>} */ (
+    /** @type {unknown} */ (vm)
+  );
+  const rawRunInThisContext = vmModule.runInThisContext;
+  if (typeof rawRunInThisContext === "function") {
+    vmModule.runInThisContext = function (
+      /** @type {string} */ code,
+      /** @type {any} */ options,
+    ) {
+      const result = rawRunInThisContext.call(this, code, options);
+      try {
+        const file = options?.filename;
+        if (typeof file === "string") countModuleEval(file, "vm");
+      } catch {
+        // counting must never break an evaluation
+      }
+      return result;
+    };
+  }
+
+  /** Files seen on a module channel recently: import and require both publish
+   * for the same load of a CJS file, and one evaluation must not count twice. */
+  const seenChannelLoads = new Map();
+  for (const channel of [
+    "tracing:module.import:start",
+    "tracing:module.require:start",
+  ]) {
+    diagnosticsChannel.channel(channel).subscribe((/** @type {any} */ msg) => {
+      try {
+        const raw = msg?.url ?? msg?.id ?? "";
+        let file = String(raw);
+        if (file.startsWith("file://")) {
+          try {
+            file = decodeURIComponent(file.slice(7));
+          } catch {
+            return;
+          }
+        }
+        if (!file.startsWith("/")) return;
+        const at = now();
+        const last = seenChannelLoads.get(file);
+        if (last !== undefined && at - last < 50) return;
+        seenChannelLoads.set(file, at);
+        countModuleEval(
+          file,
+          channel.includes("import") ? "import" : "require",
+        );
+      } catch {
+        // best effort
+      }
+    });
+  }
 
   // --- C3: large synchronous fs operations ---------------------------------
 

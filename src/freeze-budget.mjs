@@ -20,9 +20,7 @@ export const FREEZE_GATE_COUNTERS = Object.freeze([
   "identicalRewrites",
   "longLivedTimers",
   "providerRegistrations",
-  "providerState",
   "snapshotRebuilds",
-  "moduleEvals",
   "moduleReEvals",
   "qualifiedBlocks",
 ]);
@@ -583,6 +581,24 @@ export function evaluateFreeze(result, config) {
       config.thresholds,
       config.repeat,
     );
+    // A pi-internal counter read through a seam that is not there is not a 0:
+    // the harness says which seam failed and the run cannot decide, exactly
+    // like an unclosed phase.
+    const seams = result.scenarios[scenario].candidate.seams ?? [];
+    if (seams.includes("modelRuntime")) {
+      anyInconclusive = true;
+      checks.push({
+        id: `${ANY_OWNER}.${scenario}.@seam`,
+        owner: ANY_OWNER,
+        scenario,
+        counter: "@seam",
+        measured: 0,
+        expected: undefined,
+        limitSource: "none",
+        status: "INCONCLUSIVE",
+        note: "the harness could not reach ctx.modelRegistry.runtime (or a method the counters wrap): provider registrations and snapshot rebuilds are not measurable on this pi, so no count is reported",
+      });
+    }
     const closed =
       result.scenarios[scenario].candidate.phaseSource === "probe" &&
       result.scenarios[scenario].vanilla.phaseSource === "probe";

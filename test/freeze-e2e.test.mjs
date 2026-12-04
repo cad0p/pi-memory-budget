@@ -71,8 +71,22 @@ function runFreeze(args, env = {}) {
  * @param {any} json @param {string} owner
  */
 function ownerCounts(json, owner) {
-  const o = json.scenarios.fresh.candidate.ownersByPhase.startup[owner];
+  const o = json.scenarios.fresh?.candidate?.ownersByPhase?.startup?.[owner];
   return o ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 };
+}
+
+/**
+ * The three step-1 counters of an owner: a deepEqual on the raw object would
+ * turn every later counter (moduleEvals is reported but never gated) into a
+ * test failure that has nothing to do with the class under test.
+ * @param {any} o
+ */
+function baseCounts(o) {
+  return {
+    syncSpawn: o?.syncSpawn ?? 0,
+    asyncSpawn: o?.asyncSpawn ?? 0,
+    bigSyncFs: o?.bigSyncFs ?? 0,
+  };
 }
 
 test(
@@ -92,6 +106,11 @@ test(
     );
     assert.equal(counts.asyncSpawn, 0);
     assert.equal(counts.bigSyncFs, 0);
+    // a .ts extension is evaluated through jiti's vm path: C7 must see it
+    assert.ok(
+      counts.moduleEvals >= 1,
+      `the TypeScript module was evaluated: ${JSON.stringify(counts)}`,
+    );
     // vanilla loads no extension, so it can never show the fixture's event
     assert.equal(
       "fx-freeze" in r.json.scenarios.fresh.vanilla.ownersByPhase.startup,
@@ -163,6 +182,38 @@ test(
 );
 
 test(
+  "a provider registered at session_start is counted, with its snapshot rebuilds",
+  { skip, timeout: 600000 },
+  () => {
+    const r = runFreeze(["--extension", fx("ext-provider.js")]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    const counts = ownerCounts(r.json, "fx-freeze");
+    assert.equal(
+      counts.providerRegistrations,
+      1,
+      `one registration must count once: ${JSON.stringify(counts)}\n${r.md}`,
+    );
+    assert.ok(
+      counts.snapshotRebuilds >= 1,
+      `a registration rebuilds the snapshot: ${JSON.stringify(counts)}`,
+    );
+    assert.equal(counts.syncSpawn, 0);
+    assert.equal(counts.asyncSpawn, 0);
+    const site = r.json.scenarios.fresh.candidate.callSites.find(
+      (/** @type {any} */ s) => s.kind === "providerRegistrations",
+    );
+    assert.match(String(site.callSite), /ext-provider\.js:\d+:\d+$/);
+    // the harness reports the factory-time state, not a per-owner count
+    assert.equal(
+      typeof r.json.scenarios.fresh.candidate.ownersByPhase.startup.any
+        ?.providerState,
+      "number",
+    );
+    assert.deepEqual(r.json.scenarios.fresh.candidate.seams, []);
+  },
+);
+
+test(
   "an async subprocess in session_start is counted as asyncSpawn",
   { skip, timeout: 600000 },
   () => {
@@ -189,7 +240,10 @@ test(
       `write + read above the threshold: ${JSON.stringify(counts)}`,
     );
     const kb = big.json.scenarios.fresh.candidate.callSites
-      .filter((/** @type {any} */ s) => s.owner === "fx-freeze")
+      .filter(
+        (/** @type {any} */ s) =>
+          s.owner === "fx-freeze" && s.kind === "bigSyncFs",
+      )
       .map((/** @type {any} */ s) => s.maxKb);
     assert.ok(
       kb.every((/** @type {number} */ k) => k >= 2048 && k < 2100),
@@ -198,7 +252,7 @@ test(
     const small = runFreeze(["--extension", fx("ext-smallfs.js")]);
     assert.equal(small.status, 0, `${small.stderr}\n${small.md}`);
     assert.deepEqual(
-      ownerCounts(small.json, "fx-freeze"),
+      baseCounts(ownerCounts(small.json, "fx-freeze")),
       { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
       "under the threshold nothing is counted",
     );
@@ -245,7 +299,7 @@ test(
       "qualifiedOver75 counts exactly the qualified over-gate gaps",
     );
     // and it never counts as a subprocess or fs event
-    assert.deepEqual(ownerCounts(r.json, "fx-freeze"), {
+    assert.deepEqual(baseCounts(ownerCounts(r.json, "fx-freeze")), {
       syncSpawn: 0,
       asyncSpawn: 0,
       bigSyncFs: 0,
@@ -259,7 +313,7 @@ test(
   () => {
     const r = runFreeze(["--extension", fx("ext-clean.js")]);
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
-    assert.deepEqual(ownerCounts(r.json, "fx-freeze"), {
+    assert.deepEqual(baseCounts(ownerCounts(r.json, "fx-freeze")), {
       syncSpawn: 0,
       asyncSpawn: 0,
       bigSyncFs: 0,
@@ -316,11 +370,7 @@ test(
       "pi answered get_state on a resumed session",
     );
     assert.deepEqual(
-      s.candidate.ownersByPhase.startup["fx-freeze"] ?? {
-        syncSpawn: 0,
-        asyncSpawn: 0,
-        bigSyncFs: 0,
-      },
+      baseCounts(s.candidate.ownersByPhase.startup["fx-freeze"]),
       { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
       "a clean extension adds no sync subprocess on a 20 MB session",
     );
