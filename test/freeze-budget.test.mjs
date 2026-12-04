@@ -645,8 +645,10 @@ test('gate: an extension id that collides with "any" is refused, never credited 
       "a reserved package name is a validation error, not a silent PASS",
     );
     fs.writeFileSync(path.join(dir, "package.json"), `{"name":"fx-ok"}\n`);
+    // Each root is also registered by realpath, so one file can produce two
+    // entries with the same id (a no-op root, not a second owner).
     assert.deepEqual(
-      extensionRoots([path.join(dir, "index.ts")]).map((x) => x.id),
+      [...new Set(extensionRoots([path.join(dir, "index.ts")]).map((x) => x.id))],
       ["fx-ok"],
       "a normal id passes",
     );
