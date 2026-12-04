@@ -55,6 +55,17 @@ jobs:
           set -euo pipefail
           mkdir -p .validity
           cfg=$(mktemp) && printf '{"freeze":{"scenarios":["fresh"]}}' > "$cfg"
+          # Onboard the clean fixture the way a consumer would: record what it
+          # measures, then require the busy fixture to exceed it. Without this
+          # the clean run is red on pi's own startup block (measured 158-175 ms,
+          # unattributed), which is a property of pi, not of the extension --
+          # and declaring that measured count is what --record exists for.
+          node src/cli.mjs freeze \
+            --cwd . --fixtures-dir .validity/fixtures \
+            --extension test/fixtures/freeze/ext-clean.js \
+            --config "$cfg" --scenarios fresh --runs 2 --record \
+            --json .validity/record.json --quiet > /dev/null || echo "record exited $? (an unconfirmable or spanned block is reported, not recorded)"
+          node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log("recorded expectations: "+JSON.stringify(j.freeze.expect))' "$cfg"
           # The exit code is data here (0 PASS, 1 FAIL, 3 INCONCLUSIVE), so it is
           # recorded and not treated as a failure: what must not happen is a run
           # that produces no JSON at all, which is the only thing this aborts on.

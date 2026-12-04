@@ -20,7 +20,17 @@ export const FREEZE_GATE_COUNTERS = Object.freeze([
   "qualifiedBlocks",
 ]);
 
-/** The never-acceptable classes: 0 unless the extension declares otherwise. */
+/**
+ * The never-acceptable class: 0 unless the extension declares otherwise.
+ *
+ * `qualifiedBlocks` is in here because a main-thread block is never acceptable,
+ * but with one difference the measurement forced: on ubuntu-latest pi's own
+ * startup blocks past the gate in every run (measured: 158-175 ms, unattributed,
+ * no sync call behind it), so loading even a clean extension shifts the
+ * candidate-minus-vanilla count by one. The default stays 0 — a run that adds a
+ * block is red — and `--record` may declare the measured count, which turns the
+ * row into a ratchet: a regression adds a whole block on top and fails.
+ */
 export const FREEZE_DEFAULT_LIMITS = Object.freeze({
   syncSpawn: 0,
   qualifiedBlocks: 0,
@@ -749,7 +759,13 @@ export function recordFreeze(file, raw, result, config) {
         throw new UsageError(
           `--record refused: ${id} measured ${value}, which is not an integer; a count is a whole number of events`,
         );
-      if (Object.hasOwn(FREEZE_DEFAULT_LIMITS, counter)) {
+      // A block count of 0 needs no line: 0 is already the default, and the
+      // interesting declaration is the non-zero one a measured run produced.
+      if (counter === "qualifiedBlocks" && value === 0) return;
+      if (
+        Object.hasOwn(FREEZE_DEFAULT_LIMITS, counter) &&
+        counter !== "qualifiedBlocks"
+      ) {
         if (value === 0) return;
         skipped.push({
           id,
@@ -785,11 +801,21 @@ export function recordFreeze(file, raw, result, config) {
     // nothing to record: writing the 0 it could confirm would declare a
     // decision nobody made, and the next quiet run would be judged against it.
     const blocks = measured.blocks;
-    if (blocks && !blocks.decides && blocks.unconfirmed > 0) {
+    if (blocks && blocks.spanning > 0) {
+      // A sync call of the extension's own at or over the gate is not a number
+      // to ratchet: it is deterministic evidence that the main thread was
+      // blocked, and syncSpawn's hard zero already fails it. Recording it would
+      // turn "you froze the TUI" into a budget line.
       skipped.push({
         id: `${ANY_OWNER}.${scenario}.qualifiedBlocks`,
         measured: blocks.confirmed,
-        why: `the host could not confirm a block count (${blocks.reason}); it is a never-acceptable class as well, so declare or waive it by hand on a quiet host`,
+        why: "a sync call of the extension at or over the gate spans a block: that is deterministic evidence, not a count to ratchet; fix it or waive it by hand",
+      });
+    } else if (blocks && !blocks.decides && blocks.unconfirmed > 0) {
+      skipped.push({
+        id: `${ANY_OWNER}.${scenario}.qualifiedBlocks`,
+        measured: blocks.confirmed,
+        why: `the host could not confirm a block count (${blocks.reason}); re-run on a quiet host, then record or declare it by hand`,
       });
     } else {
       want(ANY_OWNER, "qualifiedBlocks", measured.any.qualifiedBlocks);

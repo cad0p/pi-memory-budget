@@ -450,10 +450,31 @@ test("gate: blocks are one scenario-level counter, and the band follows threshol
     (c) => c.id === `${ANY_OWNER}.fresh.qualifiedBlocks`,
   );
   assert.equal(row?.measured, 1);
+  // The default is still 0 (a block is never acceptable), but pi's own startup
+  // blocks past the gate on a 4-vCPU runner, so a clean extension measures 1
+  // there and --record may declare it: the row then becomes a ratchet.
   assert.equal(row?.expected, 0);
   assert.equal(row?.limitSource, "default");
   assert.equal(row?.status, "FAIL");
   assert.equal(twice.verdict, "FAIL");
+  const declared = evaluateFreeze(
+    resultOf({}, { runs: [{ blocks: 1 }, { blocks: 1 }] }),
+    cfg({ expect: { [ANY_OWNER]: { fresh: { qualifiedBlocks: 1 } } } }),
+  );
+  assert.equal(
+    declared.checks.find((c) => c.counter === "qualifiedBlocks")?.status,
+    "PASS",
+    "the recorded count is the ratchet",
+  );
+  const over = evaluateFreeze(
+    resultOf({}, { runs: [{ blocks: 2 }, { blocks: 2 }] }),
+    cfg({ expect: { [ANY_OWNER]: { fresh: { qualifiedBlocks: 1 } } } }),
+  );
+  assert.equal(
+    over.checks.find((c) => c.counter === "qualifiedBlocks")?.status,
+    "FAIL",
+    "one more block than the ratchet fails",
+  );
 
   // The same 120 ms block is not over a 200 ms gate, so the run is clean.
   const loose = evaluateFreeze(
