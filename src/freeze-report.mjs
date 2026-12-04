@@ -88,7 +88,7 @@ export function renderFreezeMarkdown(input) {
   );
   out.push(
     evaluation
-      ? `The gate reads the startup phase only, candidate minus vanilla, per owner: \`syncSpawn\` and qualified blocks at or over ${blockGateMs} ms are never acceptable unless an extension declares a maximum for them in \`freeze.expect\` (or waives the result with a reason), and any other counter that is non-zero and undeclared FAILs with "declare the expected count". A count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate.`
+      ? `The gate reads the startup phase only, candidate minus vanilla, per owner: \`syncSpawn\` is never acceptable unless an extension declares a maximum for it in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and \`qualifiedBlocks\` is measured and banded at ${blockGateMs} ms but is ADVISORY in this step: its gate lands with the confirm-by-repeat rule, because one run's qualified count moves with scheduler noise. A count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate.`
       : `Report-only: this config has no \`freeze\` section, so nothing is gated and the exit code is 0 once the run measured everything. Add a \`freeze\` section (see the README) to turn these counts into a gate: \`syncSpawn\` = 0 in startup, no qualified block at or over ${blockGateMs} ms, and every other counter declared in \`freeze.expect\`.`,
     "",
   );
@@ -178,7 +178,27 @@ export function renderFreezeMarkdown(input) {
     }
     const worst = Number(meta.runs) > 1 ? " (worst over the runs)" : "";
     out.push(
-      `Event-loop blocks${worst} (candidate): ${s.candidate.blocks.over20} gaps of at least 20 ms, ${s.candidate.blocks.over75} at or over ${blockGateMs} ms, ${s.candidate.blocks.qualifiedOver75} qualified at or over ${blockGateMs} ms, worst ${fmt(s.candidate.blocks.maxMs, 1)} ms. Vanilla: ${s.vanilla.blocks.over20} at or over 20 ms, worst ${fmt(s.vanilla.blocks.maxMs, 1)} ms.`,
+      "Event-loop blocks" +
+        worst +
+        " (startup phase, candidate): " +
+        s.candidate.blocks.byPhase.startup.over20 +
+        " gaps of at least 20 ms, " +
+        s.candidate.blocks.byPhase.startup.overGate +
+        " at or over " +
+        blockGateMs +
+        " ms, " +
+        s.candidate.blocks.byPhase.startup.qualified +
+        " qualified at or over " +
+        blockGateMs +
+        " ms, worst " +
+        fmt(s.candidate.blocks.byPhase.startup.maxMs, 1) +
+        " ms. Vanilla: " +
+        s.vanilla.blocks.byPhase.startup.overGate +
+        " at or over " +
+        blockGateMs +
+        " ms, worst " +
+        fmt(s.vanilla.blocks.byPhase.startup.maxMs, 1) +
+        " ms.",
       "",
     );
     const sites = s.candidate.callSites;
@@ -254,6 +274,7 @@ export function renderFreezeJson(input) {
       ? {
           scenarios: gate.scenarios,
           defaults: gate.defaults,
+          expect: gate.expect,
           thresholds: gate.thresholds,
           waivers: gate.waivers,
           checks: evaluation?.checks ?? [],

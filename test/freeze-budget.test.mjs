@@ -330,12 +330,17 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
       resultOf({ asyncSpawn: 1, syncSpawn: 1 }),
       config,
     );
-    assert.deepEqual(rec.recorded, ["fx.fresh.asyncSpawn=1"]);
+    // 0 is recorded too: leaving a stale maximum behind would keep the gate
+    // allowing a count the extension no longer has.
+    assert.deepEqual(rec.recorded, [
+      "fx.fresh.asyncSpawn=1",
+      "fx.fresh.bigSyncFs=0",
+    ]);
     assert.equal(rec.skipped.length, 1);
     assert.match(rec.skipped[0].why, /never-acceptable class/);
     const written = JSON.parse(fs.readFileSync(file, "utf8"));
     assert.deepEqual(written.freeze.expect, {
-      fx: { fresh: { asyncSpawn: 1 } },
+      fx: { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },
     });
     assert.deepEqual(
       written.extensions,
@@ -343,7 +348,9 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
       "other keys survive",
     );
 
-    // a second run with the recorded config passes
+    // A second run with the recorded config reconciles what it could record;
+    // the never-acceptable count it refused still FAILs, which is why the
+    // command exits nonzero when it skips one.
     const after = evaluateFreeze(
       resultOf({ asyncSpawn: 1, syncSpawn: 1 }),
       cfg(written.freeze),
@@ -351,6 +358,10 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
     assert.equal(
       after.checks.find((c) => c.counter === "asyncSpawn")?.status,
       "PASS",
+    );
+    assert.equal(
+      after.checks.find((c) => c.counter === "syncSpawn")?.status,
+      "FAIL",
     );
 
     assert.throws(
@@ -361,7 +372,7 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
           resultOf({ asyncSpawn: 1 }, { unclosed: true }),
           config,
         ),
-      /refused: the probe never closed the startup phase/,
+      /refused: the probe never closed the candidate startup phase/,
     );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

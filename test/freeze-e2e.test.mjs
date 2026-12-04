@@ -374,8 +374,9 @@ test(
     ]);
     assert.equal(first.status, 0, `${first.stderr}\n${first.md}`);
     const written = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    // 0 is recorded as well, so a stale maximum cannot keep the gate open
     assert.deepEqual(written.freeze.expect, {
-      "fx-freeze": { fresh: { asyncSpawn: 1 } },
+      "fx-freeze": { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },
     });
     const second = runFreeze([
       "--extension",

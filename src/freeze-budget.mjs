@@ -8,6 +8,7 @@
 
 import fs from "node:fs";
 import { UsageError } from "./args.mjs";
+import { NON_EXTENSION_OWNERS } from "./freeze.mjs";
 import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
 
 /** Counters a freeze budget may name. */
@@ -155,7 +156,15 @@ export function resolveFreezeConfig(raw, opts) {
         throw new UsageError(
           `freeze.defaults: unknown counter "${k}" (known: ${FREEZE_GATE_COUNTERS.join(", ")})`,
         );
-      defaults[k] = count(v, `freeze.defaults.${k}`);
+      const value = count(v, `freeze.defaults.${k}`);
+      const fixed = /** @type {Record<string, number>} */ (
+        FREEZE_DEFAULT_LIMITS
+      )[k];
+      if (fixed !== undefined && value !== 0)
+        throw new UsageError(
+          `freeze.defaults.${k}: this is a never-acceptable class and its default stays ${fixed}; declare a per-extension maximum in freeze.expect.<extension>.<scenario>.${k}, or waive a result, so the exception is visible where it applies`,
+        );
+      defaults[k] = value;
     }
   }
   /** @type {Record<string, Record<string, Record<string, number>>>} */
@@ -183,6 +192,16 @@ export function resolveFreezeConfig(raw, opts) {
           if (!FREEZE_GATE_COUNTERS.includes(counter))
             throw new UsageError(
               `freeze.expect.${ext}.${scenario}: unknown counter "${counter}" (known: ${FREEZE_GATE_COUNTERS.join(", ")})`,
+            );
+          const valid =
+            counter === "qualifiedBlocks"
+              ? ext === ANY_OWNER
+              : ext !== ANY_OWNER;
+          if (!valid)
+            throw new UsageError(
+              counter === "qualifiedBlocks"
+                ? `freeze.expect.${ext}.${scenario}.qualifiedBlocks: blocks are a scenario-level counter, key it under "${ANY_OWNER}" (${ANY_OWNER}.${scenario}.qualifiedBlocks)`
+                : `freeze.expect.${ext}.${scenario}.${counter}: per-owner counters cannot be keyed under "${ANY_OWNER}"; name the extension id`,
             );
           perCounter[counter] = count(
             value,
@@ -336,7 +355,13 @@ function judge(measured, expected, source) {
  */
 export function evaluateFreeze(result, config) {
   const extensionOwners = [
-    ...new Set(ownersOf(result).map((o) => o.id)),
+    ...new Set(
+      ownersOf(result)
+        .map((o) => o.id)
+        // an extension whose package.json name collides with a reserved owner id
+        // would otherwise be charged with (or credited for) pi's own work
+        .filter((id) => !NON_EXTENSION_OWNERS.includes(id)),
+    ),
   ].sort();
   /** @type {GateCheck[]} */
   const checks = [];
@@ -344,7 +369,24 @@ export function evaluateFreeze(result, config) {
   const usedWaivers = new Set();
   let anyInconclusive = false;
   for (const scenario of config.scenarios) {
-    if (!result.scenarios[scenario]) continue;
+    if (!result.scenarios[scenario]) {
+      // A declared scenario that did not run is NOT a pass. Silently skipping
+      // it produced 0 checks, verdict PASS and exit 0 while the scenario that
+      // did run measured a violating counter.
+      anyInconclusive = true;
+      checks.push({
+        id: `${ANY_OWNER}.${scenario}.@scenario`,
+        owner: ANY_OWNER,
+        scenario,
+        counter: "@scenario",
+        measured: 0,
+        expected: undefined,
+        limitSource: "none",
+        status: "INCONCLUSIVE",
+        note: "freeze.scenarios declares this scenario but the run did not execute it (--scenarios wins): nothing was gated here",
+      });
+      continue;
+    }
     const measured = measureStartup(result, scenario, config.thresholds);
     const closed =
       result.scenarios[scenario].candidate.phaseSource === "probe" &&
@@ -373,8 +415,14 @@ export function evaluateFreeze(result, config) {
             : expected !== undefined
               ? "default"
               : "none";
-        const value =
+        // Candidate minus vanilla can be negative (pi's own count moved). A
+        // negative delta is floored at 0 for the gate and says so, instead of
+        // passing as "can be tightened to -3".
+        const raw =
           /** @type {Record<string, number>} */ (counts)[counter] ?? 0;
+        const value = Math.max(0, raw);
+        const negative =
+          raw < 0 ? ` (candidate measured ${raw} against vanilla)` : "";
         // A pair with nothing declared and nothing measured is not a check:
         // printing one row per extension per counter per scenario would bury
         // the rows that decide.
@@ -416,7 +464,7 @@ export function evaluateFreeze(result, config) {
           expected,
           limitSource: source,
           status: judged.status,
-          note: judged.note,
+          note: `${judged.note ?? ""}${negative}`.trim() || undefined,
         });
         const reason = config.waivers[id];
         if (reason && judged.status === "FAIL") {
@@ -439,21 +487,10 @@ export function evaluateFreeze(result, config) {
       // id would make the report (and any consumer of the JSON) ambiguous.
       existing.unusedWaiver = true;
       existing.note = `waiver is unused (the counter does not fail), remove it${existing.note ? `; ${existing.note}` : ""}`;
-      continue;
     }
-    const [owner, scenario, counter] = key.split(".");
-    checks.push({
-      id: key,
-      owner,
-      scenario,
-      counter,
-      measured: 0,
-      expected: undefined,
-      limitSource: "none",
-      status: "PASS",
-      note: "waiver is unused (the counter does not fail), remove it",
-      unusedWaiver: true,
-    });
+    // No synthetic row: printing "measured 0" for a counter that was never
+    // measured would be a number the run does not have. The unused list is
+    // reported on its own line instead.
   }
   const failed = checks.some((c) => c.status === "FAIL");
   const verdict = failed ? "FAIL" : anyInconclusive ? "INCONCLUSIVE" : "PASS";
@@ -479,20 +516,32 @@ export function recordFreeze(file, raw, result, config) {
   const skipped = [];
   for (const scenario of config.scenarios) {
     if (!result.scenarios[scenario]) continue;
-    if (result.scenarios[scenario].candidate.phaseSource !== "probe")
-      throw new UsageError(
-        `--record refused: the probe never closed the startup phase of ${scenario}, so the counts are an upper bound; recording them would bake in a seam failure`,
-      );
+    // Both sides matter: the delta is candidate minus vanilla, so recording
+    // against an unclosed vanilla bakes in an upper bound the next closed run
+    // can FAIL.
+    for (const side of /** @type {const} */ (["candidate", "vanilla"]))
+      if (result.scenarios[scenario][side].phaseSource !== "probe")
+        throw new UsageError(
+          `--record refused: the probe never closed the ${side} startup phase of ${scenario}, so the counts are an upper bound; recording them would bake in a seam failure`,
+        );
     const measured = measureStartup(result, scenario, config.thresholds);
     /** @param {string} owner @param {string} counter @param {number} value */
     const want = (owner, counter, value) => {
-      if (value === 0) return;
+      // An advisory counter decides nothing, so recording it would write a
+      // promise the gate does not keep either way: leave it out silently
+      // rather than refuse the run over a number that cannot fail it.
+      if (FREEZE_ADVISORY_COUNTERS.includes(counter)) return;
+      // 0 is recorded too: a stale maximum that nobody lowers is a gate that
+      // silently keeps allowing the old count after the fix landed.
       const id = `${owner}.${scenario}.${counter}`;
-      if (config.defaults[counter] !== undefined) {
+      if (Object.hasOwn(FREEZE_DEFAULT_LIMITS, counter)) {
+        if (value === 0) return;
         skipped.push({
           id,
           measured: value,
-          why: `${counter} is a never-acceptable class (default ${config.defaults[counter]}): declaring it would switch the hard-zero default off; declare it by hand or waive it`,
+          why:
+            counter +
+            " is a never-acceptable class (default 0): declaring it would switch the hard-zero class off; declare it by hand or waive it",
         });
         return;
       }
@@ -518,7 +567,12 @@ export function recordFreeze(file, raw, result, config) {
     }
     want(ANY_OWNER, "qualifiedBlocks", measured.any.qualifiedBlocks);
   }
-  if (recorded.length)
-    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+  if (recorded.length) {
+    // Atomic replace: a crash while writing a repo-owned config must not leave
+    // a truncated budget.json behind.
+    const tmp = `${file}.pmb-record.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(raw, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  }
   return { file, recorded, skipped };
 }

@@ -171,8 +171,15 @@ export async function main(argv) {
           process.stdout.write(
             `Not recorded: ${s.id} = ${s.measured} — ${s.why}\n`,
           );
-        // Recording is onboarding, not a verdict: whatever the gate would have
-        // said, the point of the command is the config diff.
+        // The exit code stays derivable from the checks: recording what it
+        // could record does not excuse a never-acceptable count it refused to
+        // record, so a run with skipped counts still exits 1.
+        if (rec.skipped.length) {
+          process.stdout.write(
+            `\n${rec.skipped.length} never-acceptable count(s) were not recorded: the next run FAILs until they are declared or waived by hand.\n`,
+          );
+          return 1;
+        }
         return 0;
       }
       if (!evaluation) return 0; // report-only: no freeze section
