@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 - Count shared file pages once across the process tree on Linux, macOS report-only (closes #10) ([#11](https://github.com/cad0p/pi-memory-budget/pull/11))
 - Rewind- and compaction-heavy session cases, pi-vs-pi comparison (closes #12) ([#13](https://github.com/cad0p/pi-memory-budget/pull/13))
+- Count sync subprocesses, async subprocesses and large sync fs operations during startup (closes #14)
 
 ### 🐛 Bug Fixes
 
