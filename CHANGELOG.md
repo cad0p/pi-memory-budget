@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - Count provider registrations, model snapshot rebuilds and module evaluations (closes #21) ([#26](https://github.com/cad0p/pi-memory-budget/pull/26))
 - Drive reload, shutdown and timer phases as freeze scenarios (closes #22) ([#27](https://github.com/cad0p/pi-memory-budget/pull/27))
 - Answer freeze turns with a scripted provider and drive a child (closes #23) ([#28](https://github.com/cad0p/pi-memory-budget/pull/28))
+- Profile a phase so a block with no call site is attributable (closes #24) ([#29](https://github.com/cad0p/pi-memory-budget/pull/29))
 
 ### 🐛 Bug Fixes
 
