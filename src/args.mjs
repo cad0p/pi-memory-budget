@@ -65,15 +65,21 @@ freeze options (report-only in this step, no gate, no nonzero exit for counts):
   --pi <cmd>, --pi-arg <arg>   pi command and extra arguments
   --env K=V                    extra environment variable for every pi process (repeatable)
   --report <file.md>, --json <file.json>, --fixtures-dir <dir>
+  --record                     write the measured counts into freeze.expect in --config
   --quiet                      no progress output on stderr
 
 freeze counts, per owner and per phase: sync subprocesses on the main thread
 (spawnSync/execSync/execFileSync), async subprocesses started, and synchronous
-fs reads/writes at or above --big-fs-kb. It also samples the event loop: gaps
-over 75 ms qualified by main-thread CPU or a spanning sync call are recorded for
-the gate that lands in a later step, and 20-75 ms gaps are advisory. Exit code:
-0 report written, 2 usage or runtime error (including a probe that did not
-load).
+fs reads/writes at or above --big-fs-kb. It also samples the event loop: gaps at
+or over the block gate (freeze.thresholds.blockMs, default 75) qualified by
+main-thread CPU or a spanning sync call are counted for the gate, and gaps of
+20 ms up to just under the gate are advisory and never gate.
+
+With a "freeze" section in --config the run gates the startup phase, candidate
+minus vanilla, per owner, and exits 1 when a count exceeds its maximum: 0 pass
+or waived, 1 FAIL, 2 usage or runtime error (including a probe that did not
+load), 3 INCONCLUSIVE (a count could not be measured, e.g. the probe never saw
+the RPC reply). Without that section the run is report-only and exits 0.
 `;
 
 /**
@@ -140,11 +146,14 @@ export class UsageError extends Error {}
  * @property {string | undefined} report
  * @property {string | undefined} json
  * @property {string | undefined} fixturesDir
+ * @property {boolean} record write the measured counts into freeze.expect
+ * @property {boolean} scenariosGiven --scenarios was passed explicitly, so it wins
+ *   over freeze.scenarios in the config
  * @property {boolean} quiet
  * @property {boolean} help
  * @property {("fresh" | "resume")[]} scenarios
  * @property {number} idleMs
- * @property {number} bigFsKb
+ * @property {number | undefined} bigFsKb
  * @property {number} sampleMs
  */
 
@@ -176,6 +185,7 @@ export function parseFreezeArgs(argv) {
         report: { type: "string" },
         json: { type: "string" },
         "fixtures-dir": { type: "string" },
+        record: { type: "boolean" },
         quiet: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -229,9 +239,13 @@ export function parseFreezeArgs(argv) {
     fixturesDir: v["fixtures-dir"],
     quiet: v.quiet ?? false,
     help: v.help ?? false,
+    record: v.record ?? false,
+    scenariosGiven: v.scenarios !== undefined,
     scenarios: /** @type {("fresh" | "resume")[]} */ (scenarios),
     idleMs: num(v["idle-ms"], "idle-ms", { min: 100 }) ?? 2000,
-    bigFsKb: num(v["big-fs-kb"], "big-fs-kb", { min: 1 }) ?? 256,
+    // undefined, not 256: freeze.thresholds.bigSyncFsKb is the next default in
+    // the chain, and a hard 256 here would silently override the config.
+    bigFsKb: num(v["big-fs-kb"], "big-fs-kb", { min: 1 }),
     sampleMs: num(v["sample-ms"], "sample-ms", { min: 1 }) ?? 10,
   };
 }

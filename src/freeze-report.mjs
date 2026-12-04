@@ -28,6 +28,9 @@ function countCell(n, vanilla, delta) {
 /**
  * @typedef {object} FreezeReportInput
  * @property {import("./freeze-orchestrate.mjs").FreezeResult} result
+ * @property {import("./freeze-budget.mjs").FreezeConfig | null} [gate] the validated
+ *   freeze section; absent for a report-only run
+ * @property {ReturnType<typeof import("./freeze-budget.mjs").evaluateFreeze> | null} [evaluation]
  */
 
 /**
@@ -67,11 +70,14 @@ function phaseTable(out, title, rows, candidate, vanilla, phase) {
  * @returns {string}
  */
 export function renderFreezeMarkdown(input) {
-  const { result } = input;
+  const { result, evaluation } = input;
   const meta = result.meta;
   const blockGateMs = Number(meta.blockGateMs ?? 75);
   const out = [];
-  out.push("## Freeze check: REPORT-ONLY", "");
+  out.push(
+    `## Freeze check: ${evaluation ? evaluation.verdict : "REPORT-ONLY"}`,
+    "",
+  );
   out.push(
     `pi ${String(meta.piVersion)}, ${String(meta.platform)}, scenarios ${/** @type {string[]} */ (meta.scenarios).join(", ")}, ${String(meta.runs)} run(s) per configuration${Number(meta.runs) > 1 ? " (counts are medians, block figures the worst run)" : ""}, idle tail ${String(meta.idleMs)} ms, big-sync-fs threshold ${String(meta.bigFsKb)} KiB.`,
     "",
@@ -81,9 +87,41 @@ export function renderFreezeMarkdown(input) {
     "",
   );
   out.push(
-    `This step is measurement only: no budget, no waiver, no nonzero exit. The approved gate (step 2 and 3 of the plan) is \`syncSpawn\` = 0 in startup, and event-loop blocks at or over ${blockGateMs} ms qualified by main-thread CPU covering at least half the gap or a sync call spanning at least half of it, confirmed by repeat; gaps of 20 ms up to just under ${blockGateMs} ms stay advisory.`,
+    evaluation
+      ? `The gate reads the startup phase only, candidate minus vanilla, per owner: \`syncSpawn\` is never acceptable unless an extension declares a maximum for it in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and \`qualifiedBlocks\` is measured and banded at ${blockGateMs} ms but is ADVISORY in this step: its gate lands with the confirm-by-repeat rule, because one run's qualified count moves with scheduler noise. A count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate.`
+      : `Report-only: this config has no \`freeze\` section, so nothing is gated and the exit code is 0 once the run measured everything. Add a \`freeze\` section (see the README) to turn these counts into a gate: \`syncSpawn\` = 0 in startup, no qualified block at or over ${blockGateMs} ms, and every other counter declared in \`freeze.expect\`.`,
     "",
   );
+  if (evaluation) {
+    out.push("### Gate", "");
+    out.push(
+      "| Owner | Scenario | Counter | Measured | Expected | Result |",
+      "|---|---|---|---:|---:|---|",
+    );
+    for (const c of evaluation.checks) {
+      const verdict =
+        c.status === "ADVISORY"
+          ? "ADVISORY: " + (c.note ?? "measured, not gating yet")
+          : c.status === "WAIVED"
+            ? `WAIVED (would FAIL): ${c.reason} — ${c.note ?? ""}`
+            : c.status === "FAIL"
+              ? `FAIL: ${c.note ?? "over its maximum"}`
+              : c.status === "INCONCLUSIVE"
+                ? `INCONCLUSIVE: ${c.note ?? "not measurable"}`
+                : c.note
+                  ? `PASS: ${c.note}`
+                  : "PASS";
+      out.push(
+        `| ${ownerCell(c.owner)} | ${c.scenario} | ${c.counter} | ${c.measured} | ${c.expected === undefined ? "—" : c.expected} | ${verdict} |`,
+      );
+    }
+    out.push("");
+    if (!evaluation.checks.length)
+      out.push(
+        "No counter was declared and none was measured in the startup phase: nothing to gate.",
+        "",
+      );
+  }
   for (const [scenario, s] of Object.entries(result.scenarios)) {
     if (!s) continue;
     out.push(`### Scenario: ${scenario}`, "");
@@ -140,7 +178,27 @@ export function renderFreezeMarkdown(input) {
     }
     const worst = Number(meta.runs) > 1 ? " (worst over the runs)" : "";
     out.push(
-      `Event-loop blocks${worst} (candidate): ${s.candidate.blocks.over20} gaps of at least 20 ms, ${s.candidate.blocks.over75} at or over ${blockGateMs} ms, ${s.candidate.blocks.qualifiedOver75} qualified at or over ${blockGateMs} ms, worst ${fmt(s.candidate.blocks.maxMs, 1)} ms. Vanilla: ${s.vanilla.blocks.over20} at or over 20 ms, worst ${fmt(s.vanilla.blocks.maxMs, 1)} ms.`,
+      "Event-loop blocks" +
+        worst +
+        " (startup phase, candidate): " +
+        s.candidate.blocks.byPhase.startup.over20 +
+        " gaps of at least 20 ms, " +
+        s.candidate.blocks.byPhase.startup.overGate +
+        " at or over " +
+        blockGateMs +
+        " ms, " +
+        s.candidate.blocks.byPhase.startup.qualified +
+        " qualified at or over " +
+        blockGateMs +
+        " ms, worst " +
+        fmt(s.candidate.blocks.byPhase.startup.maxMs, 1) +
+        " ms. Vanilla: " +
+        s.vanilla.blocks.byPhase.startup.overGate +
+        " at or over " +
+        blockGateMs +
+        " ms, worst " +
+        fmt(s.vanilla.blocks.byPhase.startup.maxMs, 1) +
+        " ms.",
       "",
     );
     const sites = s.candidate.callSites;
@@ -195,7 +253,7 @@ export function renderFreezeMarkdown(input) {
  * @param {FreezeReportInput} input
  */
 export function renderFreezeJson(input) {
-  const { result } = input;
+  const { result, gate, evaluation } = input;
   /** @type {Record<string, unknown>} */
   const scenarios = {};
   for (const [name, s] of Object.entries(result.scenarios)) {
@@ -207,8 +265,22 @@ export function renderFreezeJson(input) {
     };
   }
   return {
-    schema: "pi-memory-budget/freeze/1",
-    reportOnly: true,
+    schema: "pi-memory-budget/freeze/2",
+    // reportOnly says whether anything decided: a run without a freeze section
+    // is a measurement, not a verdict.
+    reportOnly: !evaluation,
+    verdict: evaluation ? evaluation.verdict : "REPORT-ONLY",
+    gate: gate
+      ? {
+          scenarios: gate.scenarios,
+          defaults: gate.defaults,
+          expect: gate.expect,
+          thresholds: gate.thresholds,
+          waivers: gate.waivers,
+          checks: evaluation?.checks ?? [],
+          unusedWaivers: evaluation?.unusedWaivers ?? [],
+        }
+      : null,
     meta: result.meta,
     scenarios,
   };

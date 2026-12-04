@@ -34,6 +34,9 @@ import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
  * @property {string} [candidatePi] pi command for the candidate configuration
  * @property {string[]} [piArgs]
  * @property {boolean} [gc] GC normalization (default true)
+ * @property {Record<string, unknown>} [freeze] the freeze gate: scenarios, defaults,
+ *   expect, thresholds and waivers. Validated by src/freeze-budget.mjs, which
+ *   owns the section's shape; the memory run ignores it.
  */
 
 const KNOWN = new Set([
@@ -58,6 +61,7 @@ const KNOWN = new Set([
   "candidatePi",
   "piArgs",
   "gc",
+  "freeze",
   "$schema",
 ]);
 
@@ -112,6 +116,10 @@ export function loadConfigFile(file) {
  * @property {string} fixturesDir
  * @property {import("./budget.mjs").Budgets} budgets
  * @property {Record<string, string>} waivers
+ * @property {Record<string, unknown> | undefined} freeze the raw freeze section, if any
+ * @property {string | undefined} configPath the config file that was read (--record writes it)
+ * @property {Record<string, unknown>} rawConfig the parsed config, so --record can
+ *   round-trip it without losing keys it does not own
  */
 
 /**
@@ -218,5 +226,8 @@ export function resolveOptions(cli, tmpdir, defaults = {}) {
       : path.join(tmpdir, "pi-memory-budget"),
     budgets,
     waivers,
+    freeze: /** @type {Record<string, unknown> | undefined} */ (cfg.freeze),
+    configPath: cfgPath,
+    rawConfig: /** @type {Record<string, unknown>} */ (cfg),
   };
 }

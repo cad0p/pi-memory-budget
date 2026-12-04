@@ -128,7 +128,7 @@ The omitted side falls back to the normal `--pi` resolution. *Vanilla* is the ba
 - `setup` (a command, or case name or `*` mapped to a command) runs with `sh -c` in `--cwd` before every pi process, with `PMB_CASE`, `PMB_CONFIG` (vanilla, candidate, baseline), `PMB_RUN` and `PMB_SESSION_FILE` in its environment.
 - A **waiver** marks a budget as justified. It needs a non-empty reason and is reported as `WAIVED (would FAIL): <reason>` with the measured value, never skipped silently. Raising a limit in `budgets` is the other option; a waiver keeps the original limit visible.
 
-## Freeze checks (report-only, step 1)
+## Freeze checks
 
 `pi-memory-budget freeze` counts the events that freeze the TUI, per extension and per phase, instead of timing them: a count does not move when the machine is loaded, a duration does. Every regression we found was a countable shape before it was a stable timing — a `spawnSync` on the main thread at distill spawn, ~30 forks per `session_start` in autopatch, a 892 KB sync read per session in pi-fallback-provider.
 
@@ -156,14 +156,44 @@ Scenarios: `fresh` (`--no-session`) and `resume` (a copy of a generated session 
 pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] [--runs <n>]
   [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
   [--seed <n>] [--shape <default|rewound|compacted>] [--pi <cmd>] [--pi-arg <arg>]
-  [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>]
+  [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>] [--record]
 ```
 
-**This step is measurement only**: no budget, no waiver, no nonzero exit for a count — the report says `## Freeze check: REPORT-ONLY` and exits 0 once it measured everything, and exits 2 if a probe did not load (no probe event means no count can be trusted). Every counted class is proven non-vacuous in the e2e suite by a fixture extension that violates exactly that class (`test/fixtures/freeze/`): `execSync` in a TypeScript `session_start` (through an ESM named import, which is what `syncBuiltinESMExports` makes visible), an async `execFile`, a 2 MiB `writeFileSync` plus its read back, a 400 ms busy loop, and fixtures that must count nothing. A pi that dies before the idle tail ends is reported with its exit code and signal, never smoothed into a normal-looking report.
+**With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **startup phase only**, candidate minus vanilla, per owner — background work that lands in `idle` is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing.
+
+```json
+{
+  "freeze": {
+    "scenarios": ["fresh", "resume"],
+    "defaults": { "syncSpawn": 0, "qualifiedBlocks": 0 },
+    "expect": {
+      "my-ext": { "fresh": { "asyncSpawn": 1, "bigSyncFs": 0 } }
+    },
+    "thresholds": { "blockMs": 75, "bigSyncFsKb": 256 },
+    "waivers": {
+      "my-ext.fresh.syncSpawn": "the workspace build moves off the main thread in my-ext#12"
+    }
+  }
+}
+```
+
+- `defaults` apply to every extension and scenario. `expect.<extension>.<scenario>.<counter>` declares what the extension actually does; the extension id is the `package.json` name its `-e` path resolves to (what the report calls the owner).
+- Exceeding a maximum **FAILs**. Meeting it **PASSes**. Beating it **PASSes** with `can be tightened to N`, so the number ratchets down instead of drifting up. A counter that is non-zero and **undeclared** FAILs with `declare the expected count` — a budget must not silently ignore a count nobody thought about.
+- `qualifiedBlocks` is the scenario-level count of qualified blocks at or over `thresholds.blockMs` (default 75 ms, the owner-approved perception gate). Gaps of 20 ms up to just under the gate stay advisory. **The block count is measured and printed but does not decide the build yet**, and the report says so: on a loaded box a clean extension's startup blocks qualify in one run and not in the next (vanilla's own included), which is exactly what the confirm-by-repeat rule (min of 2 runs) exists to fix — it lands with the block gate in step 3. The threshold is not deferred: the count is banded at the gate the run is judged by, and a config whose `blockMs` differs from the band a run used is refused rather than silently judged at the wrong number.
+- A **waiver** keyed `<extension>.<scenario>.<counter>` needs a non-empty reason and is printed as `WAIVED (would FAIL): <reason>` with the measured count. A waiver that no longer fires is reported as unused, never kept silently.
+- `pi-core`, `node` and `unknown` are printed for context and **never** charged to an extension.
+- **`--record`** writes the measured counts into `freeze.expect` (a read-modify-write of the file you passed, every other key untouched) so onboarding is one command and a reviewable diff. It refuses to record when the startup phase was never closed, and it will not record a never-acceptable class: declaring `syncSpawn: 1` would switch the hard-zero default off with nobody deciding it, so those are printed for a human to declare or waive deliberately.
+- **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed) and no verdict is invented from an upper bound.
+
+With a `freeze` section the report header is `## Freeze check: PASS|FAIL|INCONCLUSIVE` and a **Gate** table follows: one row per owner/scenario/counter with measured, expected and verdict, then the evidence tables, so a FAIL points at the call site that produced the count.
+
+```bash
+pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --record
+``` Every counted class is proven non-vacuous in the e2e suite by a fixture extension that violates exactly that class (`test/fixtures/freeze/`): `execSync` in a TypeScript `session_start` (through an ESM named import, which is what `syncBuiltinESMExports` makes visible), an async `execFile`, a 2 MiB `writeFileSync` plus its read back, a 400 ms busy loop, and fixtures that must count nothing. A pi that dies before the idle tail ends is reported with its exit code and signal, never smoothed into a normal-looking report.
 
 `setup` in `budget.json` drives the memory cases and its keys are validated against them; the freeze scenarios read `freezeSetup` instead (`{"*": "…"}` or a key per scenario, `fresh`/`resume`). Two keys, not one: a hook written for the memory run's `fresh` must not silently also drive the freeze run's `fresh`.
 
-Not in this step (see the approved plan in the vault): the `freeze` budget section with hard-zero defaults, `--record`, waivers and exit-code gating; module re-evaluations; provider registrations; identical rewrites; long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution.
+Not yet (see the approved plan in the vault): module re-evaluations, provider registrations, identical rewrites and long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution; the repeat rule for unexplained blocks.
 
 ### Freezing regressions in CI
 

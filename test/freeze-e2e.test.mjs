@@ -82,7 +82,7 @@ test(
     const r = runFreeze(["--extension", fx("ext-sync.ts")]);
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
     assert.match(r.md, /^## Freeze check: REPORT-ONLY/);
-    assert.equal(r.json.schema, "pi-memory-budget/freeze/1");
+    assert.equal(r.json.schema, "pi-memory-budget/freeze/2");
     assert.equal(r.json.reportOnly, true);
     const counts = ownerCounts(r.json, "fx-freeze");
     assert.equal(
@@ -283,6 +283,169 @@ test(
       { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
       "a clean extension adds no sync subprocess on a 20 MB session",
     );
+  },
+);
+
+/** @param {string} name @param {Record<string, unknown>} freeze */
+function freezeConfig(name, freeze) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `${JSON.stringify({ freeze }, null, 2)}\n`);
+  return file;
+}
+
+test(
+  "an undeclared syncSpawn fails the gate with exit 1",
+  { skip, timeout: 600000 },
+  () => {
+    const cfg = freezeConfig("gate-undeclared.json", { scenarios: ["fresh"] });
+    const r = runFreeze(["--extension", fx("ext-sync.ts"), "--config", cfg]);
+    assert.equal(r.status, 1, `${r.stderr}\n${r.md}`);
+    assert.match(r.md, /^## Freeze check: FAIL/);
+    assert.equal(r.json.verdict, "FAIL");
+    assert.equal(r.json.reportOnly, false);
+    assert.equal(r.json.schema, "pi-memory-budget/freeze/2");
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
+    );
+    assert.ok(row, JSON.stringify(r.json.gate.checks));
+    assert.equal(row.status, "FAIL");
+    assert.equal(row.measured, 1);
+    assert.equal(row.expected, 0);
+    assert.match(String(row.note), /never-acceptable class/);
+  },
+);
+
+test(
+  "the same run passes once the expectation is declared",
+  { skip, timeout: 600000 },
+  () => {
+    const cfg = freezeConfig("gate-declared.json", {
+      scenarios: ["fresh"],
+      expect: { "fx-freeze": { fresh: { syncSpawn: 1 } } },
+    });
+    const r = runFreeze(["--extension", fx("ext-sync.ts"), "--config", cfg]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.match(r.md, /^## Freeze check: PASS/);
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
+    );
+    assert.equal(row.status, "PASS");
+    assert.equal(row.limitSource, "expect");
+  },
+);
+
+test(
+  "a waiver with a reason turns that failure into WAIVED and exit 0",
+  { skip, timeout: 600000 },
+  () => {
+    const cfg = freezeConfig("gate-waived.json", {
+      scenarios: ["fresh"],
+      waivers: {
+        "fx-freeze.fresh.syncSpawn":
+          "test: the fixture exists to violate this counter",
+      },
+    });
+    const r = runFreeze(["--extension", fx("ext-sync.ts"), "--config", cfg]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.match(
+      r.md,
+      /WAIVED \(would FAIL\): test: the fixture exists to violate this counter/,
+    );
+    assert.match(r.md, /^## Freeze check: PASS/);
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncSpawn",
+    );
+    assert.equal(row.status, "WAIVED");
+    assert.deepEqual(r.json.gate.unusedWaivers, []);
+  },
+);
+
+test(
+  "--record writes the expectation that the next run passes with",
+  { skip, timeout: 600000 },
+  () => {
+    const cfg = freezeConfig("gate-record.json", { scenarios: ["fresh"] });
+    const first = runFreeze([
+      "--extension",
+      fx("ext-async.js"),
+      "--config",
+      cfg,
+      "--record",
+    ]);
+    assert.equal(first.status, 0, `${first.stderr}\n${first.md}`);
+    const written = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    // 0 is recorded as well, so a stale maximum cannot keep the gate open
+    assert.deepEqual(written.freeze.expect, {
+      "fx-freeze": { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },
+    });
+    const second = runFreeze([
+      "--extension",
+      fx("ext-async.js"),
+      "--config",
+      cfg,
+    ]);
+    assert.equal(second.status, 0, `${second.stderr}\n${second.md}`);
+    assert.match(second.md, /^## Freeze check: PASS/);
+    assert.equal(
+      second.json.gate.checks.find(
+        (/** @type {any} */ c) => c.counter === "asyncSpawn",
+      ).status,
+      "PASS",
+    );
+  },
+);
+
+test(
+  "a clean extension passes the gate on fresh and resume",
+  { skip, timeout: 900000 },
+  () => {
+    const cfg = freezeConfig("gate-clean.json", {
+      scenarios: ["fresh", "resume"],
+    });
+    const r = runFreeze([
+      "--extension",
+      fx("ext-clean.js"),
+      "--config",
+      cfg,
+      "--scenarios",
+      "fresh,resume",
+      "--session-mb",
+      "20",
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.match(r.md, /^## Freeze check: PASS/);
+    assert.deepEqual(
+      r.json.gate.checks.filter((/** @type {any} */ c) => c.status === "FAIL"),
+      [],
+    );
+    assert.equal(
+      r.json.gate.checks.some(
+        (/** @type {any} */ c) =>
+          c.owner === "pi-core" || c.owner === "unknown" || c.owner === "node",
+      ),
+      false,
+      "pi's own counters are never charged to the extension",
+    );
+  },
+);
+
+test(
+  "a main-thread block at or over the gate is reported as advisory, not gated",
+  { skip, timeout: 600000 },
+  () => {
+    const cfg = freezeConfig("gate-block.json", { scenarios: ["fresh"] });
+    const r = runFreeze(["--extension", fx("ext-busy.js"), "--config", cfg]);
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
+    );
+    assert.ok(row, JSON.stringify(r.json.gate.checks));
+    // Advisory in this step: the count is shown with the 75 ms threshold, and
+    // it does not decide the build until the confirm-by-repeat rule lands
+    // (step 3). A gate on one run would fail on scheduler noise: on a loaded
+    // box vanilla's own startup blocks qualify in one run and not the next.
+    assert.equal(row.status, "ADVISORY", `${r.md}`);
+    assert.equal(r.status, 0, `${r.md}`);
+    assert.match(r.md, /ADVISORY: advisory in this step/);
   },
 );
 

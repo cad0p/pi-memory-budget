@@ -13,6 +13,12 @@ import {
 } from "./args.mjs";
 import { resolveOptions } from "./config.mjs";
 import { writeFixture } from "./fixture.mjs";
+import {
+  evaluateFreeze,
+  FREEZE_DEFAULT_THRESHOLDS,
+  recordFreeze,
+  resolveFreezeConfig,
+} from "./freeze-budget.mjs";
 import { runFreeze } from "./freeze-orchestrate.mjs";
 import { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
 import { runBudget } from "./orchestrate.mjs";
@@ -98,6 +104,17 @@ export async function main(argv) {
         ? () => {}
         : (/** @type {string} */ m) =>
             process.stderr.write(`[pi-memory-budget freeze] ${m}\n`);
+      // The freeze section owns its thresholds (the block gate and the fs size).
+      // Without a section the run stays report-only, exactly as in step 1.
+      const gate = o.freeze
+        ? resolveFreezeConfig(o.freeze, { scenarios: a.scenarios })
+        : null;
+      const blockMs =
+        gate?.thresholds.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
+      const bigFsKb =
+        a.bigFsKb ??
+        gate?.thresholds.bigSyncFsKb ??
+        FREEZE_DEFAULT_THRESHOLDS.bigSyncFsKb;
       const result = await runFreeze(
         {
           extensions: o.extensions,
@@ -106,7 +123,12 @@ export async function main(argv) {
           // freezeSetup, never the memory run's setup: the same key would
           // otherwise drive both subcommands' "fresh"
           setup: o.freezeSetup,
-          scenarios: a.scenarios,
+          // An explicit --scenarios wins over freeze.scenarios: the person at
+          // the terminal asked for those, and a gate that silently ran a
+          // different set would make its exit code hard to trust.
+          scenarios: /** @type {("fresh" | "resume")[]} */ (
+            a.scenariosGiven ? a.scenarios : (gate?.scenarios ?? a.scenarios)
+          ),
           runs: o.runs,
           sessionMb: o.sessionMb,
           seed: o.seed,
@@ -115,12 +137,15 @@ export async function main(argv) {
           piArgs: o.piArgs,
           fixturesDir: o.fixturesDir,
           idleMs: a.idleMs,
-          bigFsKb: a.bigFsKb,
+          bigFsKb,
           sampleMs: a.sampleMs,
+          blockMs,
         },
         { log },
       );
-      const md = renderFreezeMarkdown({ result });
+      const evaluation = gate ? evaluateFreeze(result, gate) : null;
+      if (gate) result.meta.thresholds = gate.thresholds;
+      const md = renderFreezeMarkdown({ result, gate, evaluation });
       if (a.report) {
         fs.mkdirSync(path.dirname(path.resolve(a.report)), { recursive: true });
         fs.writeFileSync(a.report, md);
@@ -129,14 +154,40 @@ export async function main(argv) {
         fs.mkdirSync(path.dirname(path.resolve(a.json)), { recursive: true });
         fs.writeFileSync(
           a.json,
-          `${JSON.stringify(renderFreezeJson({ result }), null, 2)}\n`,
+          `${JSON.stringify(renderFreezeJson({ result, gate, evaluation }), null, 2)}\n`,
         );
       }
       process.stdout.write(md);
-      // Report-only: counts decide nothing in this step, so a run that measured
-      // everything exits 0 even with nonzero counts. A probe that did not load
-      // throws above and exits 2.
-      return 0;
+      if (a.record) {
+        if (!gate || !o.configPath)
+          throw new UsageError(
+            '--record needs a config file with a "freeze" section: pass --config <budget.json>',
+          );
+        const rec = recordFreeze(o.configPath, o.rawConfig, result, gate);
+        process.stdout.write(
+          `\nRecorded ${rec.recorded.length} expectation(s) in ${rec.file}${rec.recorded.length ? `:\n${rec.recorded.map((r) => `  ${r}`).join("\n")}` : ""}\n`,
+        );
+        for (const s of rec.skipped)
+          process.stdout.write(
+            `Not recorded: ${s.id} = ${s.measured} — ${s.why}\n`,
+          );
+        // The exit code stays derivable from the checks: recording what it
+        // could record does not excuse a never-acceptable count it refused to
+        // record, so a run with skipped counts still exits 1.
+        if (rec.skipped.length) {
+          process.stdout.write(
+            `\n${rec.skipped.length} never-acceptable count(s) were not recorded: the next run FAILs until they are declared or waived by hand.\n`,
+          );
+          return 1;
+        }
+        return 0;
+      }
+      if (!evaluation) return 0; // report-only: no freeze section
+      // 1 a counter FAILs its maximum; 3 no FAIL but a counter could not be
+      // measured (an unclosed startup phase); 0 pass or waived. A probe that
+      // did not load throws above and exits 2.
+      if (evaluation.checks.some((c) => c.status === "FAIL")) return 1;
+      return evaluation.verdict === "INCONCLUSIVE" ? 3 : 0;
     }
     if (cmd === "run") {
       const a = parseRunArgs(rest);
