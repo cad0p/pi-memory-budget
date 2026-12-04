@@ -413,7 +413,8 @@ test(
     // the first load's spawn stayed in startup: the phases are not merged
     assert.equal(s.candidate.ownersByPhase.startup["fx-freeze"].syncSpawn, 1);
     // vanilla loads no extension, so it can never own the fixture's reload work
-    assert.equal("fx-freeze" in s.vanilla.ownersByPhase.reload, false);
+    // (and its reload phase need not exist at all)
+    assert.equal(s.vanilla.ownersByPhase.reload?.["fx-freeze"], undefined);
   },
 );
 
