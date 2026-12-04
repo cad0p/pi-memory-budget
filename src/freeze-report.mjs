@@ -298,10 +298,13 @@ export function renderFreezeMarkdown(input) {
     );
     const sites = s.candidate.callSites;
     // moduleEvals is reported but never gated: every extension is evaluated
-    // once, and calling that "offending work" would be false.
+    // once, and calling that "offending work" would be false. providerState is
+    // the factory-time state under owner `any`, not a call by the extension.
     const owned = sites.filter(
       (x) =>
-        !NON_EXTENSION_OWNERS.includes(x.owner) && x.kind !== "moduleEvals",
+        !NON_EXTENSION_OWNERS.includes(x.owner) &&
+        x.kind !== "moduleEvals" &&
+        x.kind !== "providerState",
     );
     if (!owned.length) {
       out.push(

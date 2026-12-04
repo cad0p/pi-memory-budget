@@ -855,3 +855,12 @@ test("the probe's timer seam fires armed timers once inside a timer phase", asyn
   const phases = events.filter((e) => e.kind === "phase").map((e) => e.to);
   assert.deepEqual(phases, ["timer", "idle"]);
 });
+
+test("summarize: a zero provider state is a measurement, not a dropped event", () => {
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 10, phase: "startup", kind: "providerState", owner: "any", count: 0 },
+  ]);
+  assert.equal(s.ownersByPhase.startup.any.providerState, 0);
+  assert.deepEqual(s.seams, []);
+});
