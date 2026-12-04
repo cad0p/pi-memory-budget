@@ -14,11 +14,11 @@ export {
   writeFixture,
 } from "./fixture.mjs";
 export {
+  aggregateRuns,
   BLOCK_ADVISORY_MS,
   BLOCK_GATE_MS,
   FREEZE_COUNTERS,
   freezeDelta,
-  medianSummary,
   summarizeFreeze,
 } from "./freeze.mjs";
 export {

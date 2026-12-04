@@ -10,9 +10,9 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFreezeArgs, UsageError } from "../src/args.mjs";
 import {
+  aggregateRuns,
   BLOCK_GATE_MS,
   freezeDelta,
-  medianSummary,
   summarizeFreeze,
 } from "../src/freeze.mjs";
 import {
@@ -385,6 +385,118 @@ test("blocks are banded at the 75 ms gate and a 20-75 ms gap is only advisory", 
   );
 });
 
+test("a sync call over the gate is a block only when it is the extension's own", () => {
+  /** @param {string} owner @param {number} ms @param {"syncSpawn" | "bigSyncFs"} kind */
+  const call = (owner, ms, kind) => ({
+    t: 2,
+    phase: /** @type {"startup"} */ ("startup"),
+    kind,
+    owner,
+    ms,
+    kb: kind === "bigSyncFs" ? 2048 : undefined,
+    callSite: `${owner}.js:1:1`,
+  });
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    // both sync classes block the main thread for their whole duration
+    call("fx", 130, "syncSpawn"),
+    call("fx", 90, "bigSyncFs"),
+    // under the gate: a call, not a block
+    call("fx", 40, "syncSpawn"),
+    // pi's own and node's work is never charged to an extension, and a call
+    // hoisted out of the extension root is not evidence about the extension
+    call("pi-core", 300, "syncSpawn"),
+    call("node", 300, "bigSyncFs"),
+    call("unknown", 300, "syncSpawn"),
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedSpanning,
+    2,
+    `the extension's own 130 ms spawn and 90 ms fs call: ${JSON.stringify(s.blocks.byPhase.startup)}`,
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedUnspanned,
+    0,
+    "no sampled gap was recorded, so nothing is counted twice",
+  );
+  // The counts those calls carry are unaffected: they gate through their own
+  // counter, at their own threshold.
+  assert.equal(
+    s.owners.fx.syncSpawn,
+    2,
+    "the 40 ms call still counts as a call",
+  );
+  assert.equal(
+    s.owners["pi-core"].syncSpawn,
+    1,
+    "pi's own call is still reported",
+  );
+});
+
+test("a gap a SUB-gate sync call covers stays in the host-dependent class", () => {
+  // The probe marks a gap "spanning" when a recorded sync call covers at least
+  // half of it, whatever the call's own duration. A 40 ms call covering an
+  // 80 ms gap spans it without being a block itself: dropping the gap because
+  // it looked spanned would let a real 80 ms freeze through as a PASS.
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 40 },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "block",
+      ms: 80,
+      cpuMs: 38,
+      qualified: true,
+      spanning: true,
+      spanMs: 40,
+      owner: "fx",
+      ownerFrom: "spanning-sync",
+    },
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(
+    s.blocks.byPhase.startup.overGate,
+    1,
+    "the gap is over the gate",
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedSpanning,
+    0,
+    "the call is under the gate: it cannot be charged as a block of its own",
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedUnspanned,
+    1,
+    "and the gap it covered is counted, not dropped",
+  );
+  // A call at or over the gate explains its gap, so the gap is not counted twice.
+  const over = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 400 },
+    {
+      t: 2,
+      phase: "startup",
+      kind: "block",
+      ms: 410,
+      cpuMs: 3,
+      qualified: true,
+      spanning: true,
+      spanMs: 400,
+      owner: "fx",
+      ownerFrom: "spanning-sync",
+    },
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(over.blocks.byPhase.startup.qualifiedSpanning, 1);
+  assert.equal(
+    over.blocks.byPhase.startup.qualifiedUnspanned,
+    0,
+    "one block, counted once",
+  );
+});
+
 test("freezeDelta subtracts vanilla and lists extension owners before pi-core", () => {
   const cand = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
@@ -410,7 +522,7 @@ test("freezeDelta subtracts vanilla and lists extension owners before pi-core", 
   });
 });
 
-test("medianSummary: one run passes through, several prefer a probed run", () => {
+test("aggregateRuns: one run passes through, counts are the worst run, timings a median", () => {
   const a = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
     { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
@@ -424,10 +536,10 @@ test("medianSummary: one run passes through, several prefer a probed run", () =>
       owner: "fx",
     },
   ]);
+  // The same extension, one run later, with no subprocess: a first-run cache
+  // miss is the ordinary reason two runs disagree.
   const b = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },
-    { t: 1, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
-    { t: 2, phase: "startup", kind: "syncSpawn", owner: "fx", ms: 1 },
     {
       t: 3,
       phase: "startup",
@@ -438,9 +550,15 @@ test("medianSummary: one run passes through, several prefer a probed run", () =>
       owner: "fx",
     },
   ]);
-  assert.equal(medianSummary([a]), a);
-  const m = medianSummary([a, b]);
-  assert.equal(m.owners.fx?.syncSpawn, 1.5);
+  assert.equal(aggregateRuns([a]), a);
+  const m = aggregateRuns([a, b]);
+  // A count is what a run measured, never a mean: 0 and 1 runs of a subprocess
+  // mean the extension can start it, and "0.5" is not a count (it is not even a
+  // legal budget value, so --record would write a config the tool refuses).
+  assert.equal(m.owners.fx?.syncSpawn, 1);
+  assert.equal(m.startup.syncSpawn, 1);
+  assert.equal(m.total.syncSpawn, 1);
+  assert.ok(Number.isInteger(m.owners.fx.syncSpawn));
   assert.equal(m.blocks.over75, 1);
 });
 

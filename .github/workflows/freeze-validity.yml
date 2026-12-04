@@ -1,0 +1,122 @@
+name: Freeze validity probe
+
+# The block gate decides only on a run whose own validity signals say the host
+# was quiet (see "Valid runs and the block gate" in the README). The thresholds
+# were derived from tables like the one this job prints, so the table must be
+# reproducible: run it by hand, paste the result into the PR or the README, and
+# compare it with the numbers that are written down.
+#
+# Not a gate and not scheduled: it is a measuring instrument, and a red run here
+# says nothing about the code.
+#
+# The pull_request trigger exists because a threshold change must paste its own
+# table into the PR, and GitHub only dispatches a workflow that is already on the
+# default branch: labelling a PR "freeze-validity" is what makes the numbers
+# collectable before the change that uses them merges. It runs on every labelled
+# event, so the label can be removed and re-added to get a fresh table.
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: iterations of the freeze command (each one starts pi twice)
+        required: false
+        default: "6"
+
+permissions:
+  contents: read
+
+jobs:
+  table:
+    # A labelled pull_request whose label is something else is not a measuring
+    # request; workflow_dispatch has no label at all.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.label.name == 'freeze-validity'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # GitHub's own variables are not inputs on the labelled path; use the
+      # documented default there and the input on a dispatch.
+      RUNS: ${{ github.event.inputs.runs || '6' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run the freeze check repeatedly and print the validity table
+        run: |
+          set -euo pipefail
+          mkdir -p .validity
+          cfg=$(mktemp) && printf '{"freeze":{"scenarios":["fresh"]}}' > "$cfg"
+          # Onboard the clean fixture the way a consumer would: record what it
+          # measures, then require the busy fixture to exceed it. Without this
+          # the clean run is red on pi's own startup block (measured 158-175 ms,
+          # unattributed), which is a property of pi, not of the extension --
+          # and declaring that measured count is what --record exists for.
+          node src/cli.mjs freeze \
+            --cwd . --fixtures-dir .validity/fixtures \
+            --extension test/fixtures/freeze/ext-clean.js \
+            --config "$cfg" --scenarios fresh --runs 2 --record \
+            --json .validity/record.json --quiet > /dev/null || echo "record exited $? (an unconfirmable or spanned block is reported, not recorded)"
+          node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log("recorded expectations: "+JSON.stringify(j.freeze.expect))' "$cfg"
+          # The exit code is data here (0 PASS, 1 FAIL, 3 INCONCLUSIVE), so it is
+          # recorded and not treated as a failure: what must not happen is a run
+          # that produces no JSON at all, which is the only thing this aborts on.
+          run_once() {
+            local kind=$1 i=$2 ext=$3 code=0
+            node src/cli.mjs freeze \
+              --cwd . --fixtures-dir .validity/fixtures \
+              --extension "$ext" \
+              --config "$cfg" --scenarios fresh --runs 2 \
+              --json ".validity/$kind-$i.json" --quiet > /dev/null || code=$?
+            if [ ! -s ".validity/$kind-$i.json" ]; then
+              echo "$kind run $i produced no JSON (exit $code)" >&2
+              exit 1
+            fi
+            echo "$kind-$i exit $code"
+          }
+          for i in $(seq 1 "$RUNS"); do
+            run_once clean "$i" test/fixtures/freeze/ext-clean.js
+          done
+          for i in $(seq 1 "$RUNS"); do
+            run_once busy "$i" test/fixtures/freeze/ext-busy.js
+          done
+          {
+            echo "Load average per core, the runner: $(cut -d' ' -f1 /proc/loadavg) / $(nproc)"
+            node tools/validity-table.mjs .validity/*.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      # The instrument asserts the one thing the design promises on a quiet
+      # runner: a clean extension PASSes (exit 0) and a 400 ms main-thread block
+      # FAILs (exit 1). Without this the table could be all INCONCLUSIVE and
+      # the job would still be green, which is the acceptance criterion of
+      # issue #18 asserted nowhere.
+      - name: The gate decides (clean PASSes, busy FAILs)
+        run: |
+          set -euo pipefail
+          bad=0
+          for f in .validity/clean-*.json; do
+            v=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).verdict)' "$f")
+            if [ "$v" != PASS ]; then echo "::error file=$f::clean run verdict $v (expected PASS on a quiet runner)"; bad=1; fi
+          done
+          for f in .validity/busy-*.json; do
+            v=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).verdict)' "$f")
+            if [ "$v" != FAIL ]; then echo "::error file=$f::busy run verdict $v (expected FAIL: a 400 ms main-thread block)"; bad=1; fi
+          done
+          exit "$bad"
+      - name: The block gate's verdicts for those runs
+        run: |
+          set -euo pipefail
+          for f in .validity/*.json; do
+            node -e '
+              const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+              const row = (j.gate?.checks ?? []).find((c) => c.counter === "qualifiedBlocks");
+              console.log(`${process.argv[1]}: ${j.verdict} — qualifiedBlocks ${row?.measured ?? "n/a"} ${row?.status ?? ""}`);
+            ' "$f"
+          done | tee -a "$GITHUB_STEP_SUMMARY"

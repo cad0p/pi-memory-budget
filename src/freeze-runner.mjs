@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { sleep, stopChild, track } from "./child.mjs";
+import { hostSnapshot, pressureOf } from "./freeze-pressure.mjs";
 import { buildPiArgs } from "./pi.mjs";
 import { PI_QUIET_ENV } from "./runner.mjs";
 
@@ -22,6 +23,8 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {number} [ms] duration for the sync counters, measured gap for a block
  * @property {number | null} [cpuMs] main-thread CPU inside a measured gap
  * @property {boolean} [spanning] a recorded sync call covered at least half the gap
+ * @property {number | null} [spanMs] that call's own duration: a call under the
+ *   gate spans a gap without being a block itself
  * @property {boolean} [qualified] the block would count under the 75 ms gate rule
  * @property {boolean} [overGate] the gap is over the 75 ms gate
  * @property {number} [kb]
@@ -33,6 +36,11 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {string} [spanApi]
  * @property {string} [why]
  * @property {string} [to]
+ * @property {"startup" | "idle"} [where] calibration: the phase it ran in
+ * @property {number} [iterations] calibration: loop iterations
+ * @property {number} [wallMs] calibration: wall time of the loop
+ * @property {number | null} [ratio] calibration: wall / cpu, never under 1
+ * @property {number} [checksum] calibration: keeps the loop from being optimized out
  * @property {number} [startupMs]
  * @property {number} [samples]
  * @property {number} [blocks]
@@ -68,6 +76,8 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {boolean} exitedDuringMeasurement pi was gone before the idle tail ended
  * @property {number | null} pid
  * @property {boolean} probed whether the probe announced itself
+ * @property {import("./freeze-pressure.mjs").HostPressure | null} pressure host
+ *   pressure read just before the spawn and just after the process was gone
  * @property {string} outFile
  */
 
@@ -110,6 +120,7 @@ export async function measureFreeze(spec) {
     PMB_FREEZE_SAMPLE_MS: String(spec.sampleMs ?? 10),
   };
   fs.rmSync(spec.outFile, { force: true });
+  const pressureBefore = hostSnapshot();
   const child = spawn(spec.pi.command, args, {
     cwd: spec.cwd,
     env,
@@ -206,6 +217,7 @@ export async function measureFreeze(spec) {
       }
     }
   }
+  const pressure = pressureOf(pressureBefore, hostSnapshot());
   return {
     events,
     stderrTail,
@@ -216,6 +228,7 @@ export async function measureFreeze(spec) {
     exitedDuringMeasurement,
     pid: child.pid ?? null,
     probed: events.some((e) => e.kind === "ready"),
+    pressure,
     outFile: spec.outFile,
   };
 }

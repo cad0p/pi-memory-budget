@@ -15,12 +15,14 @@ import { resolveOptions } from "./config.mjs";
 import { writeFixture } from "./fixture.mjs";
 import {
   evaluateFreeze,
+  FREEZE_DEFAULT_REPEAT,
   FREEZE_DEFAULT_THRESHOLDS,
   recordFreeze,
   resolveFreezeConfig,
 } from "./freeze-budget.mjs";
 import { runFreeze } from "./freeze-orchestrate.mjs";
 import { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
+import { FREEZE_VALIDITY_DEFAULTS } from "./freeze-validity.mjs";
 import { runBudget } from "./orchestrate.mjs";
 import { renderJson, renderMarkdown } from "./report.mjs";
 import { installCleanupHooks } from "./runner.mjs";
@@ -97,7 +99,10 @@ export async function main(argv) {
           quiet: a.quiet,
         },
         os.tmpdir(),
-        { runs: 1 },
+        // Two runs by default: a block no sync call spans is confirmed only
+        // when it repeats (freeze.repeat, default 2), so one run could never
+        // fail on one and would answer INCONCLUSIVE for any block at all.
+        { runs: 2 },
       );
       fs.mkdirSync(o.fixturesDir, { recursive: true });
       const log = a.quiet
@@ -109,12 +114,23 @@ export async function main(argv) {
       const gate = o.freeze
         ? resolveFreezeConfig(o.freeze, { scenarios: a.scenarios })
         : null;
+      // An explicit --scenarios narrows what is RUN and therefore what is
+      // judged: evaluating a scenario the command line excluded would emit an
+      // INCONCLUSIVE row for it and exit 3, every time, for a config that
+      // declares more than this job runs.
+      if (gate && a.scenariosGiven) gate.scenarios = [...a.scenarios];
       const blockMs =
         gate?.thresholds.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
+      const repeat = gate?.repeat ?? FREEZE_DEFAULT_REPEAT;
+      const validity = gate?.validity ?? FREEZE_VALIDITY_DEFAULTS;
       const bigFsKb =
         a.bigFsKb ??
         gate?.thresholds.bigSyncFsKb ??
         FREEZE_DEFAULT_THRESHOLDS.bigSyncFsKb;
+      if (o.runs < repeat)
+        log(
+          `warning: ${o.runs} run(s) but freeze.repeat is ${repeat}: a block no sync call spans can never be confirmed and will answer INCONCLUSIVE (exit 3). Raise --runs to ${repeat}.`,
+        );
       const result = await runFreeze(
         {
           extensions: o.extensions,
@@ -140,6 +156,8 @@ export async function main(argv) {
           bigFsKb,
           sampleMs: a.sampleMs,
           blockMs,
+          repeat,
+          validity,
         },
         { log },
       );
@@ -171,16 +189,20 @@ export async function main(argv) {
           process.stdout.write(
             `Not recorded: ${s.id} = ${s.measured} — ${s.why}\n`,
           );
-        // The exit code stays derivable from the checks: recording what it
-        // could record does not excuse a never-acceptable count it refused to
-        // record, so a run with skipped counts still exits 1.
-        if (rec.skipped.length) {
+        // The exit code is about the recording, not about the run's verdict:
+        // the counters that are undeclared on a first run are exactly the ones
+        // --record exists to write, so a PASS/FAIL verdict here would be
+        // circular. 1 means a human must act (a never-acceptable count the run
+        // measured, which --record refuses to declare), 3 means the host could
+        // not measure something (a block to confirm on a quiet machine), 0 means
+        // everything it tried to record it recorded.
+        const fatal = rec.skipped.filter((s) => s.fatal).length;
+        if (rec.skipped.length)
           process.stdout.write(
-            `\n${rec.skipped.length} never-acceptable count(s) were not recorded: the next run FAILs until they are declared or waived by hand.\n`,
+            `\n${rec.skipped.length} count(s) were not recorded${fatal ? `, ${fatal} of them never-acceptable and left for a human` : ""}.\n`,
           );
-          return 1;
-        }
-        return 0;
+        if (fatal) return 1;
+        return rec.skipped.length ? 3 : 0;
       }
       if (!evaluation) return 0; // report-only: no freeze section
       // 1 a counter FAILs its maximum; 3 no FAIL but a counter could not be

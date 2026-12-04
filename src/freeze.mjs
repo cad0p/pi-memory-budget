@@ -40,6 +40,9 @@ const MAX_BLOCK_ITEMS = 50;
  * @typedef {object} BlockItem
  * @property {number} ms
  * @property {number | null} cpuMs
+ * @property {number | null} spanMs duration of the sync call the probe saw
+ *   covering this gap, null when no call covered it: a call under the gate
+ *   spans a gap without being a block itself, and the two are counted apart
  * @property {string} owner
  * @property {string} [ownerFrom]
  * @property {string | null} callSite
@@ -62,8 +65,28 @@ const MAX_BLOCK_ITEMS = 50;
  *   idle one is reported only
  * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
- * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ *   byPhase.startup is what the gate reads. qualifiedSpanning counts the
+ *   extension's own sync calls at or over the gate (a sync subprocess or a
+ *   large sync fs call, either of which blocks the main thread for its whole
+ *   duration) and qualifiedUnspanned the sampled gaps only CPU can explain;
+ *   the two need different rules, so they are counted apart.
+ * @property {{ startup: Calibration | null, idle: Calibration | null }} calibration the
+ *   probe's fixed cpu loop, timed once in each phase: the in-process validity
+ *   signal
+ * @property {HostPressure | null} pressure host pressure read around the run
  */
+
+/** One timed pass of the probe's calibration loop.
+ * @typedef {object} Calibration
+ * @property {"startup" | "idle"} where
+ * @property {number} iterations
+ * @property {number} wallMs
+ * @property {number | null} cpuMs
+ * @property {number | null} ratio wall / cpu, never under 1
+ */
+
+/** @typedef {import("./freeze-pressure.mjs").HostPressure} HostPressure */
 
 /** One row of a per-phase candidate-minus-vanilla comparison.
  * @typedef {{ owner: string, phase: string, candidate: Counts, vanilla: Counts, delta: Counts }} FreezeDeltaRow */
@@ -89,9 +112,10 @@ function zero() {
  * needs. When the probe never saw the reply every event stays in startup and
  * `phaseSource` says `none`, so the counts read as the upper bound they are.
  * @param {FreezeEvent[]} events
- * @param {{ run?: RunExit | null, blockMs?: number }} [opts] blockMs: the gate the
+ * @param {{ run?: RunExit | null, blockMs?: number, pressure?: HostPressure | null }} [opts] blockMs: the gate the
  *   per-phase block counts are banded at (default 75, the owner-approved gate;
- *   `freeze.thresholds.blockMs` can move it, and the counts follow it)
+ *   `freeze.thresholds.blockMs` can move it, and the counts follow it).
+ *   pressure: the host readings the runner took around this run.
  * @returns {FreezeSummary}
  */
 export function summarizeFreeze(events, opts = {}) {
@@ -104,6 +128,9 @@ export function summarizeFreeze(events, opts = {}) {
   const idle = zero();
   /** @type {Map<string, CallSite>} */
   const sites = new Map();
+  const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
+  /** @type {{ startup: number, idle: number }} an extension's own sync calls at or over the gate */
+  const syncOverGate = { startup: 0, idle: 0 };
   /** @type {BlockItem[]} */
   const blocks = [];
   let dropped = 0;
@@ -112,6 +139,8 @@ export function summarizeFreeze(events, opts = {}) {
   let pid = null;
   let probeReady = false;
   let phaseSource = /** @type {"probe" | "none"} */ ("none");
+  /** @type {{ startup: Calibration | null, idle: Calibration | null }} */
+  const calibration = { startup: null, idle: null };
   /** @param {FreezeEvent} e @returns {"startup" | "idle"} */
   const phaseOf = (e) => (e.phase === "idle" ? "idle" : "startup");
   for (const e of events) {
@@ -132,11 +161,26 @@ export function summarizeFreeze(events, opts = {}) {
       if (typeof e.blocksDropped === "number") dropped = e.blocksDropped;
       continue;
     }
+    if (e.kind === "calibration") {
+      // The first pass in each phase is the one the validity rule reads: a
+      // later one is a re-measurement the probe never makes.
+      const where = e.where === "idle" ? "idle" : "startup";
+      if (calibration[where] === null)
+        calibration[where] = {
+          where,
+          iterations: typeof e.iterations === "number" ? e.iterations : 0,
+          wallMs: typeof e.wallMs === "number" ? e.wallMs : 0,
+          cpuMs: typeof e.cpuMs === "number" ? e.cpuMs : null,
+          ratio: typeof e.ratio === "number" ? e.ratio : null,
+        };
+      continue;
+    }
     if (e.kind === "block") {
       const ms = typeof e.ms === "number" ? e.ms : 0;
       blocks.push({
         ms,
         cpuMs: typeof e.cpuMs === "number" ? e.cpuMs : null,
+        spanMs: typeof e.spanMs === "number" ? e.spanMs : null,
         owner: e.owner ?? "any",
         ownerFrom: e.ownerFrom,
         callSite: e.callSite ?? null,
@@ -159,6 +203,28 @@ export function summarizeFreeze(events, opts = {}) {
     bucket[which] += 1;
     total[which] += 1;
     const phase = phaseOf(e);
+    // A sync call at or over the gate IS a block: its own duration is the gap,
+    // measured directly, so no sampler and no scheduler can hide it. Counted
+    // here rather than from the sampled gap, which on a descheduled host can be
+    // much longer than the call and would then not look "spanned" at all.
+    //
+    // Both sync classes count: a spawnSync/execSync/execFileSync and a large
+    // sync fs read or write block the main thread for their whole duration, and
+    // the size-based bigSyncFs counter does not say how long that was. An
+    // extension that declares the call (a 2 MiB read it has to do) still gets
+    // the block row, because "I make one large sync read" and "I freeze the TUI
+    // for 200 ms doing it" are different claims.
+    //
+    // Only the extension's own call is charged: pi-core and node work is never
+    // charged to a consumer (decision 4 of the plan), and an "unknown" call — a
+    // dependency hoisted out of the extension root — is not evidence about the
+    // extension either.
+    if (
+      (which === "syncSpawn" || which === "bigSyncFs") &&
+      (e.ms ?? 0) >= gateMs &&
+      !NON_EXTENSION_OWNERS.includes(owner)
+    )
+      syncOverGate[phase] += 1;
     const byPhase = ownersByPhase[phase];
     let phaseBucket = byPhase[owner];
     if (!phaseBucket) {
@@ -188,14 +254,35 @@ export function summarizeFreeze(events, opts = {}) {
     site.totalMs += e.ms ?? 0;
     site.maxKb = Math.max(site.maxKb, e.kb ?? 0);
   }
-  const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
   /** @param {"startup" | "idle"} phase */
   const bandOf = (phase) => {
     const inPhase = blocks.filter((b) => b.phase === phase);
+    const qualified = inPhase.filter((b) => b.ms >= gateMs && b.qualified);
     return {
       over20: inPhase.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
       overGate: inPhase.filter((b) => b.ms >= gateMs).length,
-      qualified: inPhase.filter((b) => b.ms >= gateMs && b.qualified).length,
+      qualified: qualified.length,
+      // Two classes, two rules. A sync call over the gate is deterministic
+      // evidence: it is counted from the call itself (its duration), not from
+      // the sampled gap, because on a descheduled host the gap is longer than
+      // the call and the gap would not look spanned at all. Everything else is
+      // the host-dependent class, which the repeat rule and the validity rule
+      // exist for.
+      qualifiedSpanning: syncOverGate[phase],
+      // A gap a SUB-gate call covers belongs here, not in the bucket above and
+      // not nowhere: a 40 ms call that covers half of an 80 ms gap spans the
+      // gap without being a block itself, and dropping the gap because it
+      // looked "spanned" would let a real 80 ms freeze through as a PASS. Only
+      // a gap an extension-owned call at or over the gate explains is charged
+      // to that call's count instead.
+      qualifiedUnspanned: qualified.filter(
+        (b) =>
+          !(
+            b.spanning &&
+            (b.spanMs ?? 0) >= gateMs &&
+            !NON_EXTENSION_OWNERS.includes(b.owner)
+          ),
+      ).length,
       maxMs: inPhase.length ? Math.max(...inPhase.map((b) => b.ms)) : 0,
     };
   };
@@ -213,6 +300,8 @@ export function summarizeFreeze(events, opts = {}) {
     owners,
     ownersByPhase,
     run: opts.run ?? null,
+    calibration,
+    pressure: opts.pressure ?? null,
     callSites: [...sites.values()].sort(
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
@@ -281,21 +370,25 @@ function order(name) {
 }
 
 /**
- * Collapses several runs of the same configuration into one summary. Counts
- * are deterministic, so the median is the run value itself in the normal case
- * and absorbs the rare first-run cache miss when it is not; durations stay
- * advisory. Returns the only run when there is one.
+ * Collapses several runs of the same configuration into one summary.
+ *
+ * Counts are the WORST run, never a mean: a count is something a run measured
+ * ("this extension started one subprocess"), and two runs that disagree mean
+ * the extension CAN do it — the first-run cache miss is the usual reason. A
+ * mean of 0 and 1 would print "0.5", which is not a count anyone measured and
+ * is not even a legal budget value. Durations stay medians, because they are
+ * advisory and a single slow run is not the signal they carry.
  * @param {FreezeSummary[]} runs
  * @returns {FreezeSummary}
  */
-export function medianSummary(runs) {
+export function aggregateRuns(runs) {
   const ok = runs.filter((r) => r?.probeReady);
   const use = ok.length ? ok : runs.filter(Boolean);
   if (use.length <= 1) return use[0];
   /** @type {Record<string, Counts>} */
   const owners = {};
   for (const name of new Set(use.flatMap((r) => Object.keys(r.owners)))) {
-    owners[name] = medianCounts(
+    owners[name] = worstCounts(
       use.map(
         (r) => r.owners[name] ?? { syncSpawn: 0, asyncSpawn: 0, bigSyncFs: 0 },
       ),
@@ -307,7 +400,7 @@ export function medianSummary(runs) {
     for (const name of new Set(
       use.flatMap((r) => Object.keys(r.ownersByPhase?.[phase] ?? {})),
     )) {
-      ownersByPhase[phase][name] = medianCounts(
+      ownersByPhase[phase][name] = worstCounts(
         use.map(
           (r) =>
             r.ownersByPhase?.[phase]?.[name] ?? {
@@ -328,14 +421,16 @@ export function medianSummary(runs) {
     startupMs: med((r) => r.startupMs ?? 0),
     events: med((r) => r.events),
     samples: med((r) => r.samples),
-    total: medianCounts(use.map((r) => r.total)),
-    startup: medianCounts(use.map((r) => r.startup)),
-    idle: medianCounts(use.map((r) => r.idle)),
+    total: worstCounts(use.map((r) => r.total)),
+    startup: worstCounts(use.map((r) => r.startup)),
+    idle: worstCounts(use.map((r) => r.idle)),
     owners,
     ownersByPhase,
     // How pi ended is a fact about one process, not a median: keep the last
     // run's, which is the one whose idle tail was cut short if any was.
     run: use[use.length - 1].run ?? null,
+    calibration: worstCalibration(use),
+    pressure: worstPressure(use),
     callSites: medianCallSites(use),
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so
@@ -359,9 +454,56 @@ export function medianSummary(runs) {
 }
 
 /**
- * Call sites across several runs. The count is the median, so it reconciles
- * with the per-owner table (a median too); durations and sizes are the worst
- * seen, because a duration is advisory and a reviewer looks at the worst.
+ * The worst calibration pass per phase over several runs: a run whose own cpu
+ * loop was descheduled is the one a reader must see, so this is a maximum and
+ * the gate reads the per-run values, not this summary.
+ * @param {FreezeSummary[]} runs
+ * @returns {{ startup: Calibration | null, idle: Calibration | null }}
+ */
+export function worstCalibration(runs) {
+  /** @param {"startup" | "idle"} where @returns {Calibration | null} */
+  const of = (where) => {
+    const list = runs
+      .map((r) => r.calibration?.[where])
+      .filter((c) => c !== null && c !== undefined);
+    if (!list.length) return null;
+    return list.reduce((a, b) => ((b.ratio ?? 0) > (a.ratio ?? 0) ? b : a));
+  };
+  return { startup: of("startup"), idle: of("idle") };
+}
+
+/**
+ * The worst host pressure over several runs: the rule reads a maximum, because
+ * one loaded run makes the block count untrustworthy.
+ * @param {FreezeSummary[]} runs
+ * @returns {HostPressure | null}
+ */
+function worstPressure(runs) {
+  const list = /** @type {HostPressure[]} */ (
+    runs.map((r) => r.pressure).filter((p) => p !== null && p !== undefined)
+  );
+  if (!list.length) return null;
+  /** @param {number | null} a @param {number | null} b @returns {number | null} */
+  const max = (a, b) =>
+    a === null || a === undefined
+      ? (b ?? null)
+      : b === null || b === undefined
+        ? a
+        : Math.max(a, b);
+  return list.reduce((a, b) => ({
+    loadPerCore: max(a.loadPerCore, b.loadPerCore),
+    cpuSome10: max(a.cpuSome10, b.cpuSome10),
+    cpuFull10: max(a.cpuFull10, b.cpuFull10),
+    stealShare: max(a.stealShare, b.stealShare),
+    samples: a.samples,
+    platform: a.platform,
+  }));
+}
+
+/**
+ * Call sites across several runs. The count is the worst run, so it
+ * reconciles with the per-owner table; durations and sizes are the worst seen
+ * too, because a duration is advisory and a reviewer looks at the worst.
  * @param {FreezeSummary[]} runs
  * @returns {CallSite[]}
  */
@@ -383,7 +525,7 @@ function medianCallSites(runs) {
     }
   }
   return [...out.values()]
-    .map(({ site, counts }) => ({ ...site, count: medianOf(counts) }))
+    .map(({ site, counts }) => ({ ...site, count: Math.max(0, ...counts) }))
     .sort((a, b) => b.count - a.count || b.maxMs - a.maxMs);
 }
 
@@ -391,7 +533,7 @@ function medianCallSites(runs) {
  * Worst band over several runs: a block seen once still counts, so every
  * figure is a maximum, never a median.
  * @param {(Record<string, number> | undefined)[]} bands
- * @returns {{ over20: number, overGate: number, qualified: number, maxMs: number }}
+ * @returns {{ over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }}
  */
 function maxBand(bands) {
   /** @param {string} k */
@@ -400,16 +542,24 @@ function maxBand(bands) {
     over20: get("over20"),
     overGate: get("overGate"),
     qualified: get("qualified"),
+    qualifiedSpanning: get("qualifiedSpanning"),
+    qualifiedUnspanned: get("qualifiedUnspanned"),
     maxMs: get("maxMs"),
   };
 }
 
-/** @param {Counts[]} list @returns {Counts} */
-function medianCounts(list) {
+/**
+ * The largest count each counter reached in any run: a count is a fact one run
+ * measured, and an extension that counted 1 in one run can count 1 again.
+ * @param {Counts[]} list @returns {Counts}
+ */
+function worstCounts(list) {
+  /** @param {"syncSpawn" | "asyncSpawn" | "bigSyncFs"} k */
+  const worst = (k) => Math.max(0, ...list.map((c) => Number(c[k] ?? 0)));
   return {
-    syncSpawn: medianOf(list.map((c) => c.syncSpawn)),
-    asyncSpawn: medianOf(list.map((c) => c.asyncSpawn)),
-    bigSyncFs: medianOf(list.map((c) => c.bigSyncFs)),
+    syncSpawn: worst("syncSpawn"),
+    asyncSpawn: worst("asyncSpawn"),
+    bigSyncFs: worst("bigSyncFs"),
   };
 }
 

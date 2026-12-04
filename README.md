@@ -148,9 +148,12 @@ The probe is preloaded into pi with `NODE_OPTIONS=--import` before any extension
 
 Phases: `startup` ends at the first RPC `get_state` reply (pi answers only after sessions are bound), so it covers module load, factories, `session_start` and `resources_discover`; everything after it is `idle` and reported separately, never mixed into startup. The probe closes the phase itself, on a complete JSON line whose `type` is `response`; there is no runner-side fallback cut, because the runner measures from spawn and the probe from process start, and a cut across two clocks would silently charge idle work to startup. If the probe never sees a reply, every event stays in `startup`, the report says the startup counts are an upper bound, and none of them is gate-able. An event's owner is the nearest `package.json` directory of the `-e` path it came from, its `node_modules` included (a dependency's cost belongs to its user); events with no extension frame are reported as `pi-core`, `node` or `unknown` and are never charged to an extension. Limitation: a dependency hoisted outside that directory (a pnpm store path, a global install) cannot be traced to its user, so it lands in `unknown` — the call sites are printed for the reviewer.
 
-The probe also samples the event loop (default every 10 ms, `--sample-ms`) and bands the gaps: 20 ms up to just under 75 ms is **advisory**, and a gap at or over 75 ms is a **qualified block** only when the main thread's own CPU covered at least half of it, or a counted sync call spans at least half of it. 75 ms is the owner-approved gate, from perception research: under 20 ms is imperceptible, about 80 ms is where detection starts, 160 ms is reliably noticed, 200 ms and up everyone notices. A gap that a sync call merely ran near is not attributed to that call: only a call covering at least half the gap counts as spanning it, and an unspanned block is reported as owner `any` with `ownerFrom: none`. Blocks are recorded here; the gate that reads them lands in a later step.
+The probe also samples the event loop (default every 10 ms, `--sample-ms`) and bands the gaps: 20 ms up to just under 75 ms is **advisory**, and a gap at or over 75 ms is a **qualified block**. 75 ms is the owner-approved gate, from perception research: under 20 ms is imperceptible, about 80 ms is where detection starts, 160 ms is reliably noticed, 200 ms and up everyone notices. Two things make a gap a block:
 
-Scenarios: `fresh` (`--no-session`) and `resume` (a copy of a generated session fixture). Each scenario runs vanilla pi and the candidate pi sequentially, never concurrently, without the GC harness (its forced major GCs would trip the block sampler), offline and with the same isolation flags as the memory run.
+- **the extension's own sync call at or over the gate** (`spawnSync`/`execSync`/`execFileSync`, a large sync fs read or write). The call's own duration is the gap, measured directly, so no sampler and no scheduler can hide it, and the block counts on any host. `syncSpawn` counts the call and `bigSyncFs` counts its size, neither says how long it blocked: the block row is that second claim, and it is why declaring a 2 MiB read does not excuse a 200 ms freeze. A call owned by `pi-core`, `node` or `unknown` is never charged this way either.
+- **a gap the process's own CPU covered at least half of**, with no sync call behind it. This is the shape a busy loop has. It is the one count that depends on the host: a descheduled process makes gaps with no help from any extension, so it is judged only on runs whose own validity signals say the host was quiet, and only when it repeats (see *Valid runs and the block gate*).
+
+Scenarios: `fresh` (`--no-session`) and `resume` (a copy of a generated session fixture). Each scenario runs vanilla pi and the candidate pi sequentially, never concurrently, without the GC harness (its forced major GCs would trip the block sampler), offline and with the same isolation flags as the memory run. The freeze run defaults to **2 runs per configuration** (`--runs`): the block gate needs a repeat to confirm a CPU-only block, and one run could never do it.
 
 ```bash
 pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] [--runs <n>]
@@ -159,7 +162,7 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] 
   [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>] [--record]
 ```
 
-**With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **startup phase only**, candidate minus vanilla, per owner — background work that lands in `idle` is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing.
+**With a **`freeze` section** in `budget.json the run is a gate; without one it stays report-only.** The gate reads the **startup phase only**, candidate minus vanilla, per owner — background work that lands in `idle` is reported and never decides a build. Each extension has a maximum per counter; `syncSpawn` and `qualifiedBlocks` are **never-acceptable classes** whose default is 0, so they gate even if an extension declares nothing. The block row is the one whose measured count is not zero for every clean extension: on ubuntu-latest pi blocks its own main thread past the 75 ms gate in every run (158-175 ms measured, unattributed, no sync call behind it), so loading a clean extension moves the candidate-minus-vanilla count by one. `--record` may declare that measured count, which turns the row into a ratchet — a regression adds a whole block on top and fails — while a block a sync call of the extension spans is never recorded and stays deterministic evidence.
 
 ```json
 {
@@ -170,6 +173,7 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] 
       "my-ext": { "fresh": { "asyncSpawn": 1, "bigSyncFs": 0 } }
     },
     "thresholds": { "blockMs": 75, "bigSyncFsKb": 256 },
+    "repeat": 2,
     "waivers": {
       "my-ext.fresh.syncSpawn": "the workspace build moves off the main thread in my-ext#12"
     }
@@ -179,11 +183,56 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume] 
 
 - `defaults` apply to every extension and scenario. `expect.<extension>.<scenario>.<counter>` declares what the extension actually does; the extension id is the `package.json` name its `-e` path resolves to (what the report calls the owner).
 - Exceeding a maximum **FAILs**. Meeting it **PASSes**. Beating it **PASSes** with `can be tightened to N`, so the number ratchets down instead of drifting up. A counter that is non-zero and **undeclared** FAILs with `declare the expected count` — a budget must not silently ignore a count nobody thought about.
-- `qualifiedBlocks` is the scenario-level count of qualified blocks at or over `thresholds.blockMs` (default 75 ms, the owner-approved perception gate). Gaps of 20 ms up to just under the gate stay advisory. **The block count is measured and printed but does not decide the build yet**, and the report says so: on a loaded box a clean extension's startup blocks qualify in one run and not in the next (vanilla's own included), which is exactly what the confirm-by-repeat rule (min of 2 runs) exists to fix — it lands with the block gate in step 3. The threshold is not deferred: the count is banded at the gate the run is judged by, and a config whose `blockMs` differs from the band a run used is refused rather than silently judged at the wrong number.
+- `qualifiedBlocks` is the scenario-level count of qualified blocks at or over `thresholds.blockMs` (default 75 ms, the owner-approved perception gate). Gaps of 20 ms up to just under the gate stay advisory in the report and never gate. How it decides — and when it refuses to — is the subject of the next section. The count is banded at the gate the run is judged by; a config whose `blockMs` differs from the band a run used is refused rather than silently judged at the wrong number.
 - A **waiver** keyed `<extension>.<scenario>.<counter>` needs a non-empty reason and is printed as `WAIVED (would FAIL): <reason>` with the measured count. A waiver that no longer fires is reported as unused, never kept silently.
 - `pi-core`, `node` and `unknown` are printed for context and **never** charged to an extension.
-- **`--record`** writes the measured counts into `freeze.expect` (a read-modify-write of the file you passed, every other key untouched) so onboarding is one command and a reviewable diff. It refuses to record when the startup phase was never closed, and it will not record a never-acceptable class: declaring `syncSpawn: 1` would switch the hard-zero default off with nobody deciding it, so those are printed for a human to declare or waive deliberately.
-- **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed) and no verdict is invented from an upper bound.
+- **`--record`** writes the measured counts into `freeze.expect` (a read-modify-write of the file you passed, every other key untouched) so onboarding is one command and a reviewable diff. It refuses to record when the startup phase was never closed, and it will not record a never-acceptable class: declaring `syncSpawn: 1` would switch the hard-zero default off with nobody deciding it, so those are printed for a human to declare or waive deliberately. A block count the run could not confirm is reported the same way, with the signal that stood in the way: the run measured no maximum, so nothing is written. A block a sync call of the extension spans is likewise reported and never written: it is deterministic evidence that the main thread was blocked, not a budget line.
+- **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed, or the host could not confirm a block) and no verdict is invented from an upper bound. `--record` exits on what it could record, never on the run's verdict: the counters that are undeclared on a first run are exactly the ones it exists to write, so judging them would be circular. **1** means a human must act — it refused to record a measured never-acceptable count (a `syncSpawn`, or a block the extension's own sync call spans); **3** means the host could not measure something (a block to confirm on a quiet machine) and it recorded the rest; **0** means everything it set out to record it recorded. Every skip is printed with its reason.
+
+### Valid runs and the block gate
+
+Every other counter here is load-independent: a `spawnSync` is a `spawnSync` whether the box is idle or at load 60. A gap is not. A descheduled process shows 300 ms gaps with almost no CPU, and on a loaded machine vanilla pi's own startup blocks and unblocks run to run, so a one-run gate on a gap would fail clean code — measured on a 10-core box at load 20-70, vanilla's own startup qualified 0-4 blocks per run.
+
+So the block gate enforces only on a run that measures its own validity. Three signals, all recorded in the report and the JSON (`validity` per scenario, per run, per signal), all read from the run itself:
+
+| Signal | What it measures | Why it decides |
+|---|---|---|
+| `calibration` | the probe times a fixed amount of CPU work (sized by CPU time, never wall time) at the start and after the first RPC reply; a ratio of wall to CPU over the limit is the host keeping the main thread off a core | an extension cannot inflate or deflate it |
+| `vanillaBlocks` | the **spread** of vanilla pi's own qualified blocks across the job's runs, with no extension loaded | the same measurement, on the same code, one process earlier. A quiet host gives the same count every run; a loaded one gives an erratic count. Deliberately **not** an absolute maximum: on ubuntu-latest vanilla counts one >=75 ms startup block in every single run while the host is idle (load 0.09-0.55, pressure 0-4.8 %, 133-175 ms), so a "vanilla counted 0" rule would make every CI run INCONCLUSIVE and the gate would never enforce anything |
+| `cpuPressure`, `load`, `steal` | `/proc/pressure/cpu` some/full avg10, `/proc/loadavg` per core and the hypervisor's share of busy CPU during the run | the machine, not the code |
+
+A run is **valid** when every signal the platform offers is under its limit; a signal the platform does not offer (no `/proc/pressure` on macOS) is *unavailable*, never assumed quiet. Then:
+
+- a block **the extension's own sync call at or over the gate** spans fails the build on any host, valid or not, one run or ten: its duration is deterministic evidence, and pi's own calls (or a dependency hoisted out of the extension root) are never charged to a consumer;
+- a block **with only CPU behind it** fails only when at least `freeze.repeat` (default 2) valid runs each saw it. One sighting is a hiccup, not a regression;
+- a block seen but not confirmable — too few valid runs, or a count only one run saw when the rule needs two — makes the row **INCONCLUSIVE** and the exit code **3**, with the signal that stood in the way named in the note (`invalid host: ...`);
+- **no block at all** is a PASS whatever the host was: nothing seen is nothing to confirm.
+
+The thresholds are numbers with runs behind them, not taste:
+
+```json
+"validity": {
+  "calibrationRatio": 3,
+  "vanillaQualifiedBlocks": 0,
+  "cpuPressureSome10": 20,
+  "cpuPressureFull10": 5,
+  "loadPerCore": 1.5,
+  "stealShare": 0.05
+}
+```
+
+They were read off two measured data sets: the limits the data supports, not the tightest numbers that could be typed in.
+
+| Where | Runs | Load per core | cpu pressure some / full | Calibration wall/cpu | steal | Vanilla qualified blocks | Verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| ubuntu-latest CI (4 vCPU), clean and busy fixtures, two collections | 48 | 0.09-0.55 | 0.0-4.8 / 0.0 | 1.00-1.23 | 0.0 | 1 in every run (spread 0) | VALID |
+| 10-core box at load 20-70 | 12 | 2.0-6.1 | 40.9-79.9 / 0.0-41.3 | 1.6-6.2 | 0.0 | 0-4 (spread up to 4) | INVALID |
+
+The signal therefore needs at least two runs: a single run measures no spread, so there the signal is recorded as *unavailable* (never as an absolute maximum, and never as quiet) and the other signals judge the run alone. That is why the freeze command defaults to `--runs 2` and warns when a config's `runs` leaves fewer.
+
+That contrast is why the vanilla signal reads a spread rather than an absolute maximum: on the CI runner pi blocks its own main thread past the 75 ms gate during startup in *every* run, on an idle host (133-175 ms across two 24-run collections, owner `any`, no call site: this is pi's own synchronous startup work, not a subprocess), while the box's own count is erratic. `calibrationRatio` is likewise not the "tightest" of the three host signals — 3 sits above the CI maximum of 1.23 and below the box's 6.2, but what pushes the box's runs to INVALID is load and pressure, the signals that actually separate the two hosts.
+
+The table is reproducible: `.github/workflows/freeze-validity.yml` (manual dispatch) runs the freeze command repeatedly and prints exactly these rows with `tools/validity-table.mjs`. `freeze.validity` overrides any threshold where a host is known to be noisier or quieter; a missing seam stays unavailable whatever the number.
 
 With a `freeze` section the report header is `## Freeze check: PASS|FAIL|INCONCLUSIVE` and a **Gate** table follows: one row per owner/scenario/counter with measured, expected and verdict, then the evidence tables, so a FAIL points at the call site that produced the count.
 
@@ -193,7 +242,7 @@ pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --reco
 
 `setup` in `budget.json` drives the memory cases and its keys are validated against them; the freeze scenarios read `freezeSetup` instead (`{"*": "…"}` or a key per scenario, `fresh`/`resume`). Two keys, not one: a hook written for the memory run's `fresh` must not silently also drive the freeze run's `fresh`.
 
-Not yet (see the approved plan in the vault): module re-evaluations, provider registrations, identical rewrites and long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution; the repeat rule for unexplained blocks.
+Not yet (see the approved plan in the vault): module re-evaluations, provider registrations, identical rewrites and long-lived timers; the `turn`, `child`, `reload`, `shutdown` and `timer` scenarios; the scripted provider; CPU-profile attribution.
 
 ### Freezing regressions in CI
 
