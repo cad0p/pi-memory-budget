@@ -62,7 +62,7 @@ const MAX_BLOCK_ITEMS = 50;
  *   idle one is reported only
  * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
- * @property {{ over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
  */
 
 /** One row of a per-phase candidate-minus-vanilla comparison.
@@ -89,7 +89,9 @@ function zero() {
  * needs. When the probe never saw the reply every event stays in startup and
  * `phaseSource` says `none`, so the counts read as the upper bound they are.
  * @param {FreezeEvent[]} events
- * @param {{ run?: RunExit | null }} [opts]
+ * @param {{ run?: RunExit | null, blockMs?: number }} [opts] blockMs: the gate the
+ *   per-phase block counts are banded at (default 75, the owner-approved gate;
+ *   `freeze.thresholds.blockMs` can move it, and the counts follow it)
  * @returns {FreezeSummary}
  */
 export function summarizeFreeze(events, opts = {}) {
@@ -186,6 +188,17 @@ export function summarizeFreeze(events, opts = {}) {
     site.totalMs += e.ms ?? 0;
     site.maxKb = Math.max(site.maxKb, e.kb ?? 0);
   }
+  const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
+  /** @param {"startup" | "idle"} phase */
+  const bandOf = (phase) => {
+    const inPhase = blocks.filter((b) => b.phase === phase);
+    return {
+      over20: inPhase.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
+      overGate: inPhase.filter((b) => b.ms >= gateMs).length,
+      qualified: inPhase.filter((b) => b.ms >= gateMs && b.qualified).length,
+      maxMs: inPhase.length ? Math.max(...inPhase.map((b) => b.ms)) : 0,
+    };
+  };
   blocks.sort((a, b) => b.ms - a.ms);
   return {
     probeReady,
@@ -204,6 +217,10 @@ export function summarizeFreeze(events, opts = {}) {
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
     blocks: {
+      // Per-phase bands: the gate reads startup only, and a scenario-wide
+      // count would let background work decide a build.
+      byPhase: { startup: bandOf("startup"), idle: bandOf("idle") },
+      gateMs,
       over20: blocks.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
       over75: blocks.filter((b) => b.ms >= BLOCK_GATE_MS).length,
       qualifiedOver75: blocks.filter(
@@ -323,6 +340,11 @@ export function medianSummary(runs) {
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so
       // these are maxima, not medians (a block seen once still counts).
+      byPhase: {
+        startup: maxBand(use.map((r) => r.blocks.byPhase?.startup)),
+        idle: maxBand(use.map((r) => r.blocks.byPhase?.idle)),
+      },
+      gateMs: use[0].blocks.gateMs ?? BLOCK_GATE_MS,
       over20: Math.max(...use.map((r) => r.blocks.over20)),
       over75: Math.max(...use.map((r) => r.blocks.over75)),
       qualifiedOver75: Math.max(...use.map((r) => r.blocks.qualifiedOver75)),
@@ -363,6 +385,23 @@ function medianCallSites(runs) {
   return [...out.values()]
     .map(({ site, counts }) => ({ ...site, count: medianOf(counts) }))
     .sort((a, b) => b.count - a.count || b.maxMs - a.maxMs);
+}
+
+/**
+ * Worst band over several runs: a block seen once still counts, so every
+ * figure is a maximum, never a median.
+ * @param {(Record<string, number> | undefined)[]} bands
+ * @returns {{ over20: number, overGate: number, qualified: number, maxMs: number }}
+ */
+function maxBand(bands) {
+  /** @param {string} k */
+  const get = (k) => Math.max(0, ...bands.map((b) => Number(b?.[k] ?? 0)));
+  return {
+    over20: get("over20"),
+    overGate: get("overGate"),
+    qualified: get("qualified"),
+    maxMs: get("maxMs"),
+  };
 }
 
 /** @param {Counts[]} list @returns {Counts} */

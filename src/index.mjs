@@ -21,6 +21,16 @@ export {
   medianSummary,
   summarizeFreeze,
 } from "./freeze.mjs";
+export {
+  ANY_OWNER,
+  evaluateFreeze,
+  FREEZE_DEFAULT_LIMITS,
+  FREEZE_DEFAULT_THRESHOLDS,
+  FREEZE_GATE_COUNTERS,
+  measureStartup,
+  recordFreeze,
+  resolveFreezeConfig,
+} from "./freeze-budget.mjs";
 export { runFreeze } from "./freeze-orchestrate.mjs";
 export { renderFreezeJson, renderFreezeMarkdown } from "./freeze-report.mjs";
 export { extensionRoot, extensionRoots, piRoots } from "./freeze-roots.mjs";

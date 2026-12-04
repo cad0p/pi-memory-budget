@@ -37,6 +37,8 @@ import { runSetup } from "./setup.mjs";
  * @property {number} idleMs
  * @property {number} bigFsKb
  * @property {number} sampleMs
+ * @property {number} [blockMs] the gate the per-phase block counts are banded at
+ *   (`freeze.thresholds.blockMs`, default 75)
  */
 
 /**
@@ -145,6 +147,7 @@ export async function runFreeze(o, hooks = {}) {
             extraArgs: o.piArgs,
           });
           const s = summarizeFreeze(r.events, {
+            blockMs: o.blockMs,
             run: {
               exitT: r.exitT,
               code: r.exitCode,
@@ -201,7 +204,7 @@ export async function runFreeze(o, hooks = {}) {
     idleMs: o.idleMs,
     bigFsKb: o.bigFsKb,
     sampleMs: o.sampleMs,
-    blockGateMs: BLOCK_GATE_MS,
+    blockGateMs: o.blockMs ?? BLOCK_GATE_MS,
     blockAdvisoryMs: BLOCK_ADVISORY_MS,
     sessionMb: o.sessionMb,
     seed: o.seed,
