@@ -8,7 +8,15 @@ name: Freeze validity probe
 #
 # Not a gate and not scheduled: it is a measuring instrument, and a red run here
 # says nothing about the code.
+#
+# The pull_request trigger exists because a threshold change must paste its own
+# table into the PR, and GitHub only dispatches a workflow that is already on the
+# default branch: labelling a PR "freeze-validity" is what makes the numbers
+# collectable before the change that uses them merges. It runs on every labelled
+# event, so the label can be removed and re-added to get a fresh table.
 on:
+  pull_request:
+    types: [labeled]
   workflow_dispatch:
     inputs:
       runs:
@@ -21,8 +29,17 @@ permissions:
 
 jobs:
   table:
+    # A labelled pull_request whose label is something else is not a measuring
+    # request; workflow_dispatch has no label at all.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.label.name == 'freeze-validity'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # GitHub's own variables are not inputs on the labelled path; use the
+      # documented default there and the input on a dispatch.
+      RUNS: ${{ github.event.inputs.runs || '6' }}
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
@@ -34,25 +51,31 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Run the freeze check repeatedly and print the validity table
-        env:
-          RUNS: ${{ inputs.runs }}
         run: |
           set -euo pipefail
           mkdir -p .validity
           cfg=$(mktemp) && printf '{"freeze":{"scenarios":["fresh"]}}' > "$cfg"
-          for i in $(seq 1 "$RUNS"); do
+          # The exit code is data here (0 PASS, 1 FAIL, 3 INCONCLUSIVE), so it is
+          # recorded and not treated as a failure: what must not happen is a run
+          # that produces no JSON at all, which is the only thing this aborts on.
+          run_once() {
+            local kind=$1 i=$2 ext=$3 code=0
             node src/cli.mjs freeze \
               --cwd . --fixtures-dir .validity/fixtures \
-              --extension test/fixtures/freeze/ext-clean.js \
+              --extension "$ext" \
               --config "$cfg" --scenarios fresh --runs 2 \
-              --json ".validity/clean-$i.json" --quiet > /dev/null
+              --json ".validity/$kind-$i.json" --quiet > /dev/null || code=$?
+            if [ ! -s ".validity/$kind-$i.json" ]; then
+              echo "$kind run $i produced no JSON (exit $code)" >&2
+              exit 1
+            fi
+            echo "$kind-$i exit $code"
+          }
+          for i in $(seq 1 "$RUNS"); do
+            run_once clean "$i" test/fixtures/freeze/ext-clean.js
           done
           for i in $(seq 1 "$RUNS"); do
-            node src/cli.mjs freeze \
-              --cwd . --fixtures-dir .validity/fixtures \
-              --extension test/fixtures/freeze/ext-busy.js \
-              --config "$cfg" --scenarios fresh --runs 2 \
-              --json ".validity/busy-$i.json" --quiet > /dev/null || true
+            run_once busy "$i" test/fixtures/freeze/ext-busy.js
           done
           {
             echo "Load average per core, the runner: $(cut -d' ' -f1 /proc/loadavg) / $(nproc)"
