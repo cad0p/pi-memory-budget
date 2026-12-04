@@ -385,6 +385,55 @@ test("blocks are banded at the 75 ms gate and a 20-75 ms gap is only advisory", 
   );
 });
 
+test("a sync call over the gate is a block only when it is the extension's own", () => {
+  /** @param {string} owner @param {number} ms @param {"syncSpawn" | "bigSyncFs"} kind */
+  const call = (owner, ms, kind) => ({
+    t: 2,
+    phase: /** @type {"startup"} */ ("startup"),
+    kind,
+    owner,
+    ms,
+    kb: kind === "bigSyncFs" ? 2048 : undefined,
+    callSite: `${owner}.js:1:1`,
+  });
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    // both sync classes block the main thread for their whole duration
+    call("fx", 130, "syncSpawn"),
+    call("fx", 90, "bigSyncFs"),
+    // under the gate: a call, not a block
+    call("fx", 40, "syncSpawn"),
+    // pi's own and node's work is never charged to an extension, and a call
+    // hoisted out of the extension root is not evidence about the extension
+    call("pi-core", 300, "syncSpawn"),
+    call("node", 300, "bigSyncFs"),
+    call("unknown", 300, "syncSpawn"),
+    { t: 900, phase: "idle", kind: "phase", to: "idle", startupMs: 900 },
+  ]);
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedSpanning,
+    2,
+    `the extension's own 130 ms spawn and 90 ms fs call: ${JSON.stringify(s.blocks.byPhase.startup)}`,
+  );
+  assert.equal(
+    s.blocks.byPhase.startup.qualifiedUnspanned,
+    0,
+    "no sampled gap was recorded, so nothing is counted twice",
+  );
+  // The counts those calls carry are unaffected: they gate through their own
+  // counter, at their own threshold.
+  assert.equal(
+    s.owners.fx.syncSpawn,
+    2,
+    "the 40 ms call still counts as a call",
+  );
+  assert.equal(
+    s.owners["pi-core"].syncSpawn,
+    1,
+    "pi's own call is still reported",
+  );
+});
+
 test("freezeDelta subtracts vanilla and lists extension owners before pi-core", () => {
   const cand = summarizeFreeze([
     { t: 0, phase: "startup", kind: "ready" },

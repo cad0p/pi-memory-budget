@@ -49,7 +49,7 @@ const LOADED = Object.freeze({
  * The events of one run: startup counters, optional blocks, a calibration pass
  * (so the run has an in-process validity signal) and the phase boundary.
  * @param {Partial<{ syncSpawn: number, asyncSpawn: number, bigSyncFs: number }>} [c]
- * @param {{ blocks?: number, spanning?: number, calibrationRatio?: number }} [o]
+ * @param {{ blocks?: number, spanning?: number, calibrationRatio?: number, bigFsMs?: number }} [o]
  */
 function candidateEvents(c = {}, o = {}) {
   /** @type {import("../src/freeze-runner.mjs").FreezeEvent[]} */
@@ -77,6 +77,7 @@ function candidateEvents(c = {}, o = {}) {
       kind: "bigSyncFs",
       owner: "fx",
       kb: 300,
+      ms: o.bigFsMs ?? 0,
     });
   for (let i = 0; i < (o.blocks ?? 0); i++)
     ev.push({
@@ -156,7 +157,7 @@ function vanillaEvents(o = {}) {
  * vanilla with none, and deltas computed the way the orchestrator does it.
  * \`runs\` builds one run pair per entry, for the confirm-by-repeat rule.
  * @param {Partial<{ syncSpawn: number, asyncSpawn: number, bigSyncFs: number }>} c
- * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number }} [o]
+ * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number }} [o]
  */
 function resultOf(c, o = {}) {
   const blockMs = o.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
@@ -168,7 +169,7 @@ function resultOf(c, o = {}) {
       calibrationRatio: 1,
     },
   ];
-  /** @type {{ blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number }[]} */
+  /** @type {{ blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[]} */
   const specs = /** @type {any} */ (o.runs ?? defaults);
   /** @type {import("../src/freeze.mjs").FreezeSummary[]} */
   const candRuns = specs.map((spec) =>
@@ -177,6 +178,7 @@ function resultOf(c, o = {}) {
         blocks: spec.blocks,
         spanning: spec.spanning,
         calibrationRatio: spec.calibrationRatio,
+        bigFsMs: spec.bigFsMs,
       }),
       { blockMs, pressure: spec.pressure ?? QUIET },
     ),
@@ -530,6 +532,40 @@ test("gate: an unspanned block needs repeat valid runs, a spanned one does not",
   );
 });
 
+test("gate: a large sync fs call over the gate fails the block row on a loaded host too", () => {
+  // A 2 MiB sync read that takes 200 ms blocks the main thread for 200 ms, but
+  // the size-based bigSyncFs counter says nothing about the duration: an
+  // extension may declare the read and still freeze the TUI doing it. The
+  // gate counts the call itself, so a loaded host cannot suppress it.
+  const r = resultOf(
+    { bigSyncFs: 1 },
+    { runs: [{ bigFsMs: 200 }], pressure: LOADED },
+  );
+  const ev = evaluateFreeze(
+    r,
+    cfg({ expect: { fx: { fresh: { bigSyncFs: 1 } } } }),
+  );
+  const row = ev.checks.find(
+    (c) => c.id === `${ANY_OWNER}.fresh.qualifiedBlocks`,
+  );
+  assert.equal(row?.measured, 1, JSON.stringify(ev.checks));
+  assert.equal(row?.status, "FAIL");
+  assert.equal(ev.verdict, "FAIL");
+  assert.equal(
+    ev.checks.find((c) => c.id === "fx.fresh.bigSyncFs")?.status,
+    "PASS",
+    "the declared read passes its own counter; the block row is the second claim",
+  );
+  // Under the gate the same call is only the count it already is.
+  const under = evaluateFreeze(
+    resultOf({ bigSyncFs: 1 }, { runs: [{ bigFsMs: 40 }], pressure: LOADED }),
+    cfg({ expect: { fx: { fresh: { bigSyncFs: 1 } } } }),
+  );
+  const underRow = under.checks.find((c) => c.counter === "qualifiedBlocks");
+  assert.equal(underRow?.measured, 0, "under the gate: not a block");
+  assert.equal(underRow?.status, "PASS", "nothing seen is nothing to confirm");
+});
+
 test("validity: the rule table — each signal alone can invalidate a run, an unavailable one cannot", () => {
   /** @type {[string, Record<string, unknown>, boolean, string[]][]} */
   const cases = [
@@ -630,6 +666,44 @@ test("gate: an unclosed startup phase is INCONCLUSIVE, never a silent pass or a 
     false,
     "no verdict is invented from an upper bound",
   );
+});
+
+test("--record reports a block count the host could not confirm instead of writing one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-record-block-"));
+  try {
+    const file = path.join(dir, "budget.json");
+    const raw = {
+      extensions: ["ext/index.ts"],
+      freeze: { scenarios: ["fresh"] },
+    };
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+    const config = cfg(raw.freeze);
+    // Two valid runs would confirm the block; a loaded host's runs cannot, so
+    // the number the run has is 0 and the number it saw is 1. Writing either
+    // would declare a maximum this run did not measure.
+    const rec = recordFreeze(
+      file,
+      raw,
+      resultOf(
+        { asyncSpawn: 1 },
+        { runs: [{ blocks: 1, pressure: LOADED }], pressure: LOADED },
+      ),
+      config,
+    );
+    assert.deepEqual(rec.recorded, [
+      "fx.fresh.asyncSpawn=1",
+      "fx.fresh.bigSyncFs=0",
+    ]);
+    const block = rec.skipped.find((s) => s.id === "any.fresh.qualifiedBlocks");
+    assert.ok(block, JSON.stringify(rec.skipped));
+    assert.match(block.why, /could not confirm/);
+    const written = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(written.freeze.expect, {
+      fx: { fresh: { asyncSpawn: 1, bigSyncFs: 0 } },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("--record writes the measured counts, skips never-acceptable classes, and refuses an unclosed run", () => {

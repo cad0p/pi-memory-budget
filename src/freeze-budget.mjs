@@ -356,8 +356,9 @@ export function measureStartup(result, scenario, thresholds, repeat = 2) {
  * The block count a build may be failed on.
  *
  * Two classes, two rules:
- * - a block a counted sync call spans is deterministic evidence — the call is
- *   itself gated — so the worst run decides it, on any host;
+ * - a block a counted sync call spans (an extension's own sync subprocess or
+ *   large sync fs call over the gate) is deterministic evidence — its duration
+ *   is the gap, measured directly — so the worst run decides it, on any host;
  * - a block with only cpu time behind it is confirmed only when at least
  *   `repeat` valid runs each saw that many: a descheduled process makes gaps no
  *   extension caused, and a single scheduler hiccup on a quiet host must not
@@ -659,6 +660,8 @@ export function evaluateFreeze(result, config) {
  * what an extension actually does, never a never-acceptable class: recording
  * `syncSpawn: 1` would turn the hard-zero default off with no decision, so
  * those are reported and left to a human (declare or waive, deliberately).
+ * A block count that the run could not confirm is reported as skipped with the
+ * reason, never written: the run measured no maximum.
  * @param {string} file the config file that was read
  * @param {Record<string, unknown>} raw the parsed config, as read
  * @param {import("./freeze-orchestrate.mjs").FreezeResult} result
@@ -680,7 +683,12 @@ export function recordFreeze(file, raw, result, config) {
         throw new UsageError(
           `--record refused: the probe never closed the ${side} startup phase of ${scenario}, so the counts are an upper bound; recording them would bake in a seam failure`,
         );
-    const measured = measureStartup(result, scenario, config.thresholds);
+    const measured = measureStartup(
+      result,
+      scenario,
+      config.thresholds,
+      config.repeat,
+    );
     /** @param {string} owner @param {string} counter @param {number} value */
     const want = (owner, counter, value) => {
       // 0 is recorded too: a stale maximum that nobody lowers is a gate that
@@ -717,7 +725,20 @@ export function recordFreeze(file, raw, result, config) {
       want(owner, "asyncSpawn", counts.asyncSpawn);
       want(owner, "bigSyncFs", counts.bigSyncFs);
     }
-    want(ANY_OWNER, "qualifiedBlocks", measured.any.qualifiedBlocks);
+    // A block count is the one number whose meaning depends on the host. A run
+    // that saw a block but could not confirm it measured no maximum, so there is
+    // nothing to record: writing the 0 it could confirm would declare a
+    // decision nobody made, and the next quiet run would be judged against it.
+    const blocks = measured.blocks;
+    if (blocks && !blocks.decides && blocks.unconfirmed > 0) {
+      skipped.push({
+        id: `${ANY_OWNER}.${scenario}.qualifiedBlocks`,
+        measured: blocks.confirmed,
+        why: `the host could not confirm a block count (${blocks.reason}); it is a never-acceptable class as well, so declare or waive it by hand on a quiet host`,
+      });
+    } else {
+      want(ANY_OWNER, "qualifiedBlocks", measured.any.qualifiedBlocks);
+    }
   }
   if (recorded.length) {
     // Atomic replace: a crash while writing a repo-owned config must not leave

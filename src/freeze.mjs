@@ -63,6 +63,11 @@ const MAX_BLOCK_ITEMS = 50;
  * @property {RunExit | null} run how the pi process ended
  * @property {CallSite[]} callSites aggregated call sites, most frequent first
  * @property {{ byPhase: Record<"startup" | "idle", { over20: number, overGate: number, qualified: number, qualifiedSpanning: number, qualifiedUnspanned: number, maxMs: number }>, gateMs: number, over20: number, over75: number, qualifiedOver75: number, maxMs: number, items: BlockItem[], dropped: number }} blocks
+ *   byPhase.startup is what the gate reads. qualifiedSpanning counts the
+ *   extension's own sync calls at or over the gate (a sync subprocess or a
+ *   large sync fs call, either of which blocks the main thread for its whole
+ *   duration) and qualifiedUnspanned the sampled gaps only CPU can explain;
+ *   the two need different rules, so they are counted apart.
  * @property {{ startup: Calibration | null, idle: Calibration | null }} calibration the
  *   probe's fixed cpu loop, timed once in each phase: the in-process validity
  *   signal
@@ -120,7 +125,8 @@ export function summarizeFreeze(events, opts = {}) {
   const idle = zero();
   /** @type {Map<string, CallSite>} */
   const sites = new Map();
-  /** @type {{ startup: number, idle: number }} sync calls at or over the gate */
+  const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
+  /** @type {{ startup: number, idle: number }} an extension's own sync calls at or over the gate */
   const syncOverGate = { startup: 0, idle: 0 };
   /** @type {BlockItem[]} */
   const blocks = [];
@@ -197,7 +203,23 @@ export function summarizeFreeze(events, opts = {}) {
     // measured directly, so no sampler and no scheduler can hide it. Counted
     // here rather than from the sampled gap, which on a descheduled host can be
     // much longer than the call and would then not look "spanned" at all.
-    if (which === "syncSpawn" && (e.ms ?? 0) >= (opts.blockMs ?? BLOCK_GATE_MS))
+    //
+    // Both sync classes count: a spawnSync/execSync/execFileSync and a large
+    // sync fs read or write block the main thread for their whole duration, and
+    // the size-based bigSyncFs counter does not say how long that was. An
+    // extension that declares the call (a 2 MiB read it has to do) still gets
+    // the block row, because "I make one large sync read" and "I freeze the TUI
+    // for 200 ms doing it" are different claims.
+    //
+    // Only the extension's own call is charged: pi-core and node work is never
+    // charged to a consumer (decision 4 of the plan), and an "unknown" call — a
+    // dependency hoisted out of the extension root — is not evidence about the
+    // extension either.
+    if (
+      (which === "syncSpawn" || which === "bigSyncFs") &&
+      (e.ms ?? 0) >= gateMs &&
+      !NON_EXTENSION_OWNERS.includes(owner)
+    )
       syncOverGate[phase] += 1;
     const byPhase = ownersByPhase[phase];
     let phaseBucket = byPhase[owner];
@@ -228,7 +250,6 @@ export function summarizeFreeze(events, opts = {}) {
     site.totalMs += e.ms ?? 0;
     site.maxKb = Math.max(site.maxKb, e.kb ?? 0);
   }
-  const gateMs = opts.blockMs ?? BLOCK_GATE_MS;
   /** @param {"startup" | "idle"} phase */
   const bandOf = (phase) => {
     const inPhase = blocks.filter((b) => b.phase === phase);
@@ -237,11 +258,12 @@ export function summarizeFreeze(events, opts = {}) {
       over20: inPhase.filter((b) => b.ms >= BLOCK_ADVISORY_MS).length,
       overGate: inPhase.filter((b) => b.ms >= gateMs).length,
       qualified: qualified.length,
-      // Two classes. A sync call over the gate is deterministic evidence, and
-      // it is counted from the call itself (its duration), not from the sampled
-      // gap: on a descheduled host the gap is longer than the call. A block
-      // with no sync call behind it is only cpu time, and that is the class the
-      // repeat rule and the validity rule apply to.
+      // Two classes, two rules. A sync call over the gate is deterministic
+      // evidence: it is counted from the call itself (its duration), not from
+      // the sampled gap, because on a descheduled host the gap is longer than
+      // the call and the gap would not look spanned at all. A block with no
+      // sync call behind it is only cpu time, which is the class the repeat
+      // rule and the validity rule exist for.
       qualifiedSpanning: syncOverGate[phase],
       qualifiedUnspanned: qualified.filter((b) => !b.spanning).length,
       maxMs: inPhase.length ? Math.max(...inPhase.map((b) => b.ms)) : 0,
