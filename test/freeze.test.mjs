@@ -20,7 +20,7 @@ import {
   extensionRoots,
   piRoots,
 } from "../src/freeze-roots.mjs";
-import { measureFreeze } from "../src/freeze-runner.mjs";
+import { FREEZE_HARNESS, measureFreeze } from "../src/freeze-runner.mjs";
 import {
   FREEZE_SCENARIOS,
   isFreezeScenario,
@@ -743,6 +743,8 @@ test("measureFreeze runs pi with the probe, waits for the first reply, and stops
     "--no-mcp",
     "-nc",
     "-e",
+    FREEZE_HARNESS,
+    "-e",
     "/ext/one.ts",
   ]);
   assert.match(info.nodeOptions ?? "", /--import=.*freeze-probe\.mjs/);
@@ -803,6 +805,45 @@ test("C9: long timers still armed at the end of the phase are counted, cleared o
   assert.match(String(timers[0].callSite), /probe-case\.mjs:\d+:\d+$/);
 });
 
+test("C7: a .ts file evaluated twice through vm is one moduleEvals and one moduleReEvals", async () => {
+  const { events } = await runProbe(`
+    import vm from "node:vm";
+    import path from "node:path";
+    const file = path.join(import.meta.dirname, "mod.ts");
+    vm.runInThisContext("1 + 1", { filename: file });
+    vm.runInThisContext("1 + 1", { filename: file });
+  `);
+  // node publishes the entry module too; mod.ts is the file under test
+  const evals = events.filter(
+    (e) => e.kind === "moduleEvals" && String(e.path).endsWith("mod.ts"),
+  );
+  const re = events.filter(
+    (e) => e.kind === "moduleReEvals" && String(e.path).endsWith("mod.ts"),
+  );
+  assert.equal(evals.length, 2, JSON.stringify(evals));
+  assert.equal(re.length, 1, JSON.stringify(re));
+  assert.equal(evals[0].owner, "fx-probe");
+  assert.match(String(evals[0].callSite), /mod\.ts$/);
+  assert.equal(evals[0].api, "vm");
+});
+
+test("C7: a plain .js import is counted through node's module channel", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const file = path.join(import.meta.dirname, "side.js");
+    fs.writeFileSync(file, "export const x = 1;");
+    await import(file);
+  `);
+  // node publishes the entry module too; the file under test is side.js
+  const evals = events.filter(
+    (e) => e.kind === "moduleEvals" && String(e.path).endsWith("side.js"),
+  );
+  assert.equal(evals.length, 1, JSON.stringify(events));
+  assert.equal(evals[0].owner, "fx-probe");
+  assert.equal(evals[0].api, "import");
+});
+
 test("the probe's timer seam fires armed timers once inside a timer phase", async () => {
   const { events } = await runProbe(`
     const seam = globalThis[Symbol.for("pmb.freeze.probe")];
@@ -813,4 +854,13 @@ test("the probe's timer seam fires armed timers once inside a timer phase", asyn
   `);
   const phases = events.filter((e) => e.kind === "phase").map((e) => e.to);
   assert.deepEqual(phases, ["timer", "idle"]);
+});
+
+test("summarize: a zero provider state is a measurement, not a dropped event", () => {
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready" },
+    { t: 10, phase: "startup", kind: "providerState", owner: "any", count: 0 },
+  ]);
+  assert.equal(s.ownersByPhase.startup.any.providerState, 0);
+  assert.deepEqual(s.seams, []);
 });

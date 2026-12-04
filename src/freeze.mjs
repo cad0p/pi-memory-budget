@@ -94,6 +94,11 @@ const MAX_BLOCK_ITEMS = 50;
  *   probe's fixed cpu loop, timed once in each phase: the in-process validity
  *   signal
  * @property {HostPressure | null} pressure host pressure read around the run
+ * @property {string[]} seams pi-internal seams the harness could not attach
+ *   (for example `modelRuntime`): a counter read through a missing seam is
+ *   INCONCLUSIVE, never a silent 0
+ * @property {number} factories harness factory executions in this process: one
+ *   per normal start, two after a reload (proof that the reload happened)
  */
 
 /** One timed pass of the probe's calibration loop.
@@ -159,6 +164,9 @@ export function summarizeFreeze(events, opts = {}) {
   const blocks = [];
   let dropped = 0;
   let samples = 0;
+  let factories = 0;
+  /** @type {Set<string>} */
+  const seams = new Set();
   let startupMs = null;
   let pid = null;
   let probeReady = false;
@@ -183,6 +191,14 @@ export function summarizeFreeze(events, opts = {}) {
     if (e.kind === "summary") {
       if (typeof e.samples === "number") samples = e.samples;
       if (typeof e.blocksDropped === "number") dropped = e.blocksDropped;
+      continue;
+    }
+    if (e.kind === "harnessFactory") {
+      factories += 1;
+      continue;
+    }
+    if (e.kind === "seam") {
+      if (typeof e.seam === "string") seams.add(e.seam);
       continue;
     }
     if (e.kind === "calibration") {
@@ -225,9 +241,17 @@ export function summarizeFreeze(events, opts = {}) {
     // A phase-end summary event carries how many timers were still armed
     // (`count`), not one event per timer: incrementing by 1 would turn "2
     // timers still armed" into "one long-lived timer".
+    // Two counters are a state, not one event: a phase-end timer count and
+    // the providers present at the first session_start.
     const by =
-      which === "longLivedTimers" && typeof e.count === "number" ? e.count : 1;
-    if (by <= 0) continue;
+      (which === "longLivedTimers" || which === "providerState") &&
+      typeof e.count === "number"
+        ? e.count
+        : 1;
+    // A zero provider state is a measurement: "this run saw no configured
+    // provider", not "the harness failed". It stays a 0 row (the per-owner
+    // bucket exists); a zero timer state has nothing to report.
+    if (by <= 0 && which !== "providerState") continue;
     bump(bucket, which, by);
     bump(total, which, by);
     const phase = phaseOf(e);
@@ -329,6 +353,8 @@ export function summarizeFreeze(events, opts = {}) {
     run: opts.run ?? null,
     calibration,
     pressure: opts.pressure ?? null,
+    seams: [...seams].sort(),
+    factories,
     callSites: [...sites.values()].sort(
       (a, b) => b.count - a.count || b.maxMs - a.maxMs,
     ),
@@ -451,6 +477,8 @@ export function aggregateRuns(runs) {
     run: use[use.length - 1].run ?? null,
     calibration: worstCalibration(use),
     pressure: worstPressure(use),
+    seams: [...new Set(use.flatMap((r) => r.seams ?? []))].sort(),
+    factories: Math.max(...use.map((r) => r.factories ?? 0)),
     callSites: medianCallSites(use),
     blocks: {
       // Blocks are advisory: the worst run is what a reviewer must look at, so

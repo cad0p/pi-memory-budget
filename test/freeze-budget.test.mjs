@@ -173,10 +173,10 @@ function vanillaEvents(o = {}) {
  * A FreezeResult-shaped object: a candidate with the given startup counts, a
  * vanilla with none, and deltas computed the way the orchestrator does it.
  * \`runs\` builds one run pair per entry, for the confirm-by-repeat rule.
- * @param {Partial<{ syncSpawn: number, asyncSpawn: number, bigSyncFs: number }>} c
- * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number | number[] }} [o]
+ * @param {Record<string, number>} [c]
+ * @param {{ owners?: { id: string, root: string }[], unclosed?: boolean, seams?: string[], blocks?: boolean | number, spanning?: number, blockMs?: number, runs?: { blocks?: number, spanning?: number, pressure?: any, calibrationRatio?: number, bigFsMs?: number }[], pressure?: any, repeat?: number, vanillaBlocks?: number | number[] }} [o]
  */
-function resultOf(c, o = {}) {
+function resultOf(c = {}, o = {}) {
   const blockMs = o.blockMs ?? FREEZE_DEFAULT_THRESHOLDS.blockMs;
   const defaults = [
     {
@@ -220,6 +220,7 @@ function resultOf(c, o = {}) {
     // report says so (phaseSource none), so nothing in that scenario gates
     cand.phaseSource = "none";
   }
+  if (o.seams) cand.seams = o.seams;
   return {
     scenarios: {
       fresh: {
@@ -296,9 +297,7 @@ test("freeze config: defaults, thresholds and the sections it accepts", () => {
     "identicalRewrites",
     "longLivedTimers",
     "providerRegistrations",
-    "providerState",
     "snapshotRebuilds",
-    "moduleEvals",
     "moduleReEvals",
     "qualifiedBlocks",
   ]);
@@ -988,14 +987,25 @@ test("--record writes the measured counts, skips never-acceptable classes, and r
   }
 });
 
+test("a missing modelRuntime seam is INCONCLUSIVE, never a silent 0", () => {
+  const ev = evaluateFreeze(
+    resultOf({ providerRegistrations: 0 }, { seams: ["modelRuntime"] }),
+    cfg({}),
+  );
+  assert.equal(ev.verdict, "INCONCLUSIVE");
+  const seam = ev.checks.find((c) => c.counter === "@seam");
+  assert.ok(seam, JSON.stringify(ev.checks));
+  assert.equal(seam.status, "INCONCLUSIVE");
+  assert.match(String(seam.note), /ctx\.modelRegistry\.runtime/);
+  assert.equal(ev.ok, false);
+});
+
 test("a step-3/4 counter gates: undeclared non-zero FAILs, declared PASSes", () => {
   const counters = [
     "identicalRewrites",
     "longLivedTimers",
     "providerRegistrations",
-    "providerState",
     "snapshotRebuilds",
-    "moduleEvals",
     "moduleReEvals",
   ];
   for (const counter of counters) {

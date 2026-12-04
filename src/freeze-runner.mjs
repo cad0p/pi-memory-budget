@@ -13,6 +13,12 @@ export const FREEZE_PROBE = fileURLToPath(
   new URL("./freeze-probe.mjs", import.meta.url),
 );
 
+/** The harness extension, loaded with -e in every freeze run (candidate and
+ * vanilla alike): the seam for pi's model runtime and the scenario commands. */
+export const FREEZE_HARNESS = fileURLToPath(
+  new URL("./freeze-harness.js", import.meta.url),
+);
+
 /**
  * @typedef {object} FreezeEvent
  * @property {number} t ms since the probe loaded
@@ -46,7 +52,13 @@ export const FREEZE_PROBE = fileURLToPath(
  * @property {number} [blocks]
  * @property {number} [blocksDropped]
  * @property {number} [pid]
- * @property {number} [count] a phase-end timer summary: timers still armed
+ * @property {number} [count] a phase-end timer summary: timers still armed,
+ *   or the providers present at the first session_start
+ * @property {string} [seam] a harness seam report ("modelRuntime")
+ * @property {boolean} [ok] that seam attached
+ * @property {string} [detail] why it did not
+ * @property {string} [provider] a registration's provider id
+ * @property {string} [step] a harness phase step ("start" for a reload)
  */
 
 /**
@@ -101,6 +113,9 @@ export async function measureFreeze(spec) {
     ...spec.pi.args,
     ...buildPiArgs({
       extensions: spec.extensions,
+      // The harness is not part of the measured set: it is not in `roots`, so
+      // its frames attribute as pi-core/unknown and cancel against vanilla.
+      harnessExtensions: [FREEZE_HARNESS],
       sessionFile: spec.sessionFile,
       extraArgs: spec.extraArgs,
     }),
@@ -123,6 +138,11 @@ export async function measureFreeze(spec) {
     PMB_FREEZE_SAMPLE_MS: String(spec.sampleMs ?? 10),
     PMB_FREEZE_C4_ROOTS: JSON.stringify(spec.c4Roots ?? []),
     PMB_FREEZE_C4_MAX_KB: "4096",
+    // The harness reads its own prefix: the probe deletes every PMB_FREEZE_*
+    // variable before pi's code (and the harness factory) runs.
+    PMB_HARNESS_OUT: spec.outFile,
+    PMB_HARNESS_ROOTS: JSON.stringify(spec.roots),
+    PMB_HARNESS_PI_ROOTS: JSON.stringify(spec.piRoots),
   };
   fs.rmSync(spec.outFile, { force: true });
   const pressureBefore = hostSnapshot();
