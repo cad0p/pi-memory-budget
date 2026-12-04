@@ -307,17 +307,26 @@ function expectCleanGate(r) {
     `${r.stderr}\n${r.md}`,
   );
   assert.ok(["PASS", "INCONCLUSIVE"].includes(r.json.verdict), r.md);
-  assert.equal(r.status, r.json.verdict === "PASS" ? 0 : 3, r.md);
-  const block = r.json.gate.checks.find(
+  // The verdict is the run's, the row is one scenario's: a run can be
+  // INCONCLUSIVE because one scenario's host could not decide while another
+  // scenario's block row is a clean PASS (nothing seen out there is nothing to
+  // confirm). Assert the row's own contract, never an ordering between them.
+  const blocks = r.json.gate.checks.filter(
     (/** @type {any} */ c) => c.counter === "qualifiedBlocks",
   );
-  if (r.json.verdict === "INCONCLUSIVE") {
-    assert.equal(block?.status, "INCONCLUSIVE", r.md);
-    assert.match(String(block?.note), /quiet enough/);
-  } else {
-    assert.equal(block?.status, "PASS", r.md);
+  assert.ok(blocks.length >= 1, r.md);
+  for (const b of blocks) {
+    assert.ok(["PASS", "INCONCLUSIVE"].includes(b.status), r.md);
+    if (b.status === "PASS")
+      assert.equal(
+        b.measured,
+        0,
+        `a PASS row confirms nothing: ${JSON.stringify(b)}\n${r.md}`,
+      );
+    else assert.match(String(b.note), /quiet enough/, r.md);
   }
-  return block;
+  assert.equal(r.status, r.json.verdict === "PASS" ? 0 : 3, r.md);
+  return blocks;
 }
 
 test(
