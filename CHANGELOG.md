@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file.
 
 - RSS breakdown per sample and a pinned malloc mmap threshold for the long cases (closes #7) ([#8](https://github.com/cad0p/pi-memory-budget/pull/8))
 - Count module evaluations, not import requests (closes #32) ([#38](https://github.com/cad0p/pi-memory-budget/pull/38))
+- Pass only the isolation flags pi advertises, and fail fast when pi dies (closes #34) ([#36](https://github.com/cad0p/pi-memory-budget/pull/36))
 
 ### 📚 Documentation
 
