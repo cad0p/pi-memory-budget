@@ -140,7 +140,9 @@ test("measureRun samples RSS, pings, passes cwd/env/args and leaves no process b
       r.samples.map((s) => [
         Number(s.t.toFixed(2)),
         Number(s.rss.toFixed(1)),
-        s.dedup === null ? null : Number(s.dedup.toFixed(1)),
+        s.dedup === null || s.dedup === undefined
+          ? null
+          : Number(s.dedup.toFixed(1)),
       ]),
     )}`,
   );
