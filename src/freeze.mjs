@@ -5,8 +5,11 @@
 // approved plan open-source/github/pi-memory-budget/plans/2026-12-03-deterministic-freeze-checks.
 
 /**
- * The counted event classes. The first three are step 1, `identicalRewrites`
- * and `longLivedTimers` are step 3, and the pi-internal counters are step 4.
+ * The counted event classes. The first three are step 1, `syncNonRegularRead`
+ * came from the 2026-12-09 freeze (a sync read of pi's own terminal or of a
+ * FIFO with no writer — a call that need never return, so the size-based and
+ * block-based counters cannot see it), `identicalRewrites` and
+ * `longLivedTimers` are step 3, and the pi-internal counters are step 4.
  *
  * A count is stored under the counter's own key and, like every counter, only
  * once an event was attributed to it: a run that measured nothing carries the
@@ -21,6 +24,7 @@ export const FREEZE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
   "bigSyncFs",
+  "syncNonRegularRead",
   "identicalRewrites",
   "longLivedTimers",
   "providerRegistrations",

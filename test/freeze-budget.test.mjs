@@ -85,6 +85,7 @@ function candidateEvents(c = {}, o = {}) {
   // the gate the same way the three base ones do.
   const allCounts = /** @type {Record<string, number>} */ (c);
   for (const counter of [
+    "syncNonRegularRead",
     "identicalRewrites",
     "longLivedTimers",
     "providerRegistrations",
@@ -294,6 +295,7 @@ test("freeze config: defaults, thresholds and the sections it accepts", () => {
     "syncSpawn",
     "asyncSpawn",
     "bigSyncFs",
+    "syncNonRegularRead",
     "identicalRewrites",
     "longLivedTimers",
     "providerRegistrations",
@@ -358,6 +360,75 @@ test("gate: an undeclared syncSpawn FAILs, a declared one PASSes", () => {
   assert.equal(declaredRow?.status, "PASS");
 });
 
+test("gate: a sync read of a non-regular file is never acceptable unless declared", () => {
+  const fail = evaluateFreeze(resultOf({ syncNonRegularRead: 1 }), cfg({}));
+  assert.equal(fail.verdict, "FAIL");
+  const row = fail.checks.find((c) => c.id === "fx.fresh.syncNonRegularRead");
+  assert.ok(row, JSON.stringify(fail.checks));
+  assert.equal(row.measured, 1);
+  assert.equal(row.expected, 0);
+  assert.equal(row.limitSource, "default");
+  assert.match(String(row.note), /never-acceptable class/);
+
+  // A hand-declared maximum is a deliberate decision, reported as one: the
+  // hard-zero default stays for every extension that did not decide.
+  const declared = evaluateFreeze(
+    resultOf({ syncNonRegularRead: 1 }),
+    cfg({ expect: { fx: { fresh: { syncNonRegularRead: 1 } } } }),
+  );
+  assert.equal(declared.verdict, "PASS");
+  assert.equal(
+    declared.checks.find((c) => c.id === "fx.fresh.syncNonRegularRead")
+      ?.limitSource,
+    "expect",
+  );
+  assert.throws(
+    () => cfg({ defaults: { syncNonRegularRead: 1 } }),
+    /never-acceptable class and its default stays 0/,
+  );
+});
+
+test("--record refuses a non-regular read and leaves it for a human", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-record-read-"));
+  try {
+    const file = path.join(dir, "budget.json");
+    const raw = { freeze: { scenarios: ["fresh"] } };
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+    const config = cfg(raw.freeze);
+    const rec = recordFreeze(
+      file,
+      raw,
+      resultOf({ asyncSpawn: 1, syncNonRegularRead: 1 }),
+      config,
+    );
+    assert.deepEqual(rec.recorded, [
+      "fx.fresh.asyncSpawn=1",
+      "fx.fresh.bigSyncFs=0",
+    ]);
+    const skip = rec.skipped.find(
+      (s) => s.id === "fx.fresh.syncNonRegularRead",
+    );
+    assert.ok(skip, JSON.stringify(rec.skipped));
+    assert.equal(skip.measured, 1);
+    assert.equal(skip.fatal, true, "a human must move the read or waive it");
+    assert.match(skip.why, /never-acceptable class/);
+    const written = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.equal(
+      written.freeze.expect.fx.fresh.syncNonRegularRead,
+      undefined,
+      "the never-acceptable count is never written",
+    );
+    assert.equal(
+      evaluateFreeze(resultOf({ syncNonRegularRead: 1 }), cfg(written.freeze))
+        .verdict,
+      "FAIL",
+      "what --record refused still fails the gate",
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("gate: beating a declared maximum PASSes with the ratchet note, exceeding it FAILs", () => {
   const loose = cfg({ expect: { fx: { fresh: { asyncSpawn: 3 } } } });
   const pass = evaluateFreeze(resultOf({ asyncSpawn: 1 }), loose);
@@ -386,12 +457,13 @@ test("gate: an undeclared non-default counter FAILs until it is declared", () =>
 test("gate: forms of clean, and a waiver that carries its reason", () => {
   const clean = evaluateFreeze(resultOf({}), cfg({}));
   assert.equal(clean.verdict, "PASS");
-  // The two never-acceptable classes are always rows, even at 0: a reviewer
+  // The three never-acceptable classes are always rows, even at 0: a reviewer
   // must see that they were looked at. Nothing else appears.
   assert.deepEqual(
     clean.checks.map((c) => [c.id, c.measured, c.status]),
     [
       ["fx.fresh.syncSpawn", 0, "PASS"],
+      ["fx.fresh.syncNonRegularRead", 0, "PASS"],
       ["any.fresh.qualifiedBlocks", 0, "PASS"],
     ],
     "nothing declared and nothing measured, apart from the default rows",

@@ -95,6 +95,7 @@ function run() {
     writeSync: fs.writeSync,
     openSync: fs.openSync,
     statSync: fs.statSync,
+    fstatSync: fs.fstatSync,
     promises: {
       readFile: fs.promises.readFile.bind(fs.promises),
       stat: fs.promises.stat.bind(fs.promises),
@@ -122,6 +123,18 @@ function run() {
   const t0 = now();
   const probeFile = import.meta.filename;
   const nodeDir = process.execPath.replace(/\/[^/]*$/, "");
+  // /dev/null is the one character device whose read is defined to return EOF
+  // at once (and the routine `stdio: "ignore"` target). Exempt by device
+  // number, so the /dev/stdin -> /proc/self/fd/0 -> /dev/null chain is exempt
+  // too, and a symlink or a bind mount of it is still /dev/null.
+  /** @type {{ dev: number, rdev: number } | null} */
+  let nullDevice = null;
+  try {
+    const st = raw.statSync("/dev/null");
+    nullDevice = { dev: st.dev, rdev: st.rdev };
+  } catch {
+    nullDevice = null;
+  }
 
   /** @type {"startup" | "idle" | "reload" | "shutdown" | "timer"} */
   let phase = "startup";
@@ -563,21 +576,127 @@ function run() {
   }
 
   /**
+   * The shape of a synchronous read target that can block the main thread, or
+   * null when the read is safe. A character device, a FIFO and a socket can
+   * wait forever (a terminal or pipe with no end, a FIFO with no writer, a
+   * socket with no data); a regular file cannot. /dev/null is the single
+   * exemption: its read returns EOF at once, by kernel definition.
+   * @param {import("node:fs").Stats | null} st
+   * @returns {"char-device" | "fifo" | "socket" | null}
+   */
+  function nonRegularTarget(st) {
+    if (!st) return null;
+    if (st.isCharacterDevice()) {
+      if (
+        nullDevice &&
+        st.dev === nullDevice.dev &&
+        st.rdev === nullDevice.rdev
+      )
+        return null;
+      return "char-device";
+    }
+    if (st.isFIFO()) return "fifo";
+    if (st.isSocket()) return "socket";
+    return null;
+  }
+
+  /**
+   * The target's type, read without opening it: stat follows a symlink (this
+   * is how /dev/stdin resolves to /proc/self/fd/0), fstat answers for an fd.
+   * A target that cannot be stat'ed is not counted: the read itself would fail
+   * with ENOENT/EBADF rather than block.
+   * @param {unknown} file path, URL, Buffer or fd
+   * @returns {import("node:fs").Stats | null}
+   */
+  function statTarget(file) {
+    try {
+      return typeof file === "number"
+        ? raw.fstatSync(file)
+        : raw.statSync(/** @type {any} */ (file));
+    } catch {
+      return null;
+    }
+  }
+
+  /** @param {unknown} file @returns {string} */
+  function displayPath(file) {
+    if (typeof file === "string") return file;
+    if (typeof file === "number") return `fd:${file}`;
+    if (Buffer.isBuffer(file)) return file.toString();
+    if (file instanceof URL) return file.href;
+    return String(file);
+  }
+
+  /**
+   * A synchronous read whose target is not a regular file. Emitted BEFORE the
+   * operation: the operation is the one that may never return, so an event
+   * written after it would never be written at all (the incident of
+   * 2026-12-09 was a read-to-EOF on pi's own terminal). A stack is captured
+   * only on a hit, so a regular-file read pays one stat and nothing else.
+   * @param {string} api
+   * @param {unknown} file path, URL, Buffer or fd
+   * @param {import("node:fs").Stats | null} st
+   */
+  function countNonRegularRead(api, file, st) {
+    const target = nonRegularTarget(st);
+    if (!target) return;
+    /** @type {{ owner: string, callSite: string | null }} */
+    let a = { owner: "unknown", callSite: null };
+    try {
+      a = attribute(captureStack());
+    } catch {
+      // attribution is best effort; the count still matters
+    }
+    emit({
+      kind: "syncNonRegularRead",
+      api,
+      owner: a.owner,
+      callSite: a.callSite,
+      path: displayPath(file),
+      target,
+    });
+  }
+
+  /**
+   * Whether open flags ask for read access. Node's default is "r"; a numeric
+   * flag is a read unless O_WRONLY is set (O_RDONLY is 0, O_RDWR is 2, and the
+   * access mode is the low two bits).
+   * @param {unknown} flags
+   * @returns {boolean}
+   */
+  function opensForRead(flags) {
+    if (flags === undefined || flags === null) return true;
+    if (typeof flags === "number") return (flags & fs.constants.O_WRONLY) === 0;
+    if (typeof flags !== "string" || flags === "") return true;
+    return flags.includes("r") || flags.includes("+");
+  }
+
+  /**
    * Wraps a synchronous fs call. The size is read from the result or from the
    * data argument; a call under the threshold costs nothing (no stack, no
    * event). fs' own writeFileSync/appendFileSync/copyFileSync call writeSync
    * internally, and that inner call is the same bytes: only the outermost
-   * wrapper records, or one logical write would count twice.
+   * wrapper records, or one logical write would count twice. `before` runs on
+   * that outermost call BEFORE the operation, for a counter that must record an
+   * event even when the operation never returns.
    * @param {(...args: any[]) => any} fn
    * @param {string} api
    * @param {(args: any[], result: any) => number} bytes
+   * @param {(args: any[]) => void} [before]
    */
-  function wrapFs(fn, api, bytes) {
+  function wrapFs(fn, api, bytes, before) {
     /** @this {any} @param {...any} args */
     function wrapped(...args) {
       if (writing) return fn.apply(this, args);
       fsDepth++;
       const depth = fsDepth;
+      if (depth === 1 && before) {
+        try {
+          before(args);
+        } catch {
+          // counting must never break a call, nor re-enter a wrapper
+        }
+      }
       const start = now();
       let result;
       try {
@@ -614,8 +733,23 @@ function run() {
   }
 
   const f = /** @type {Record<string, any>} */ (/** @type {unknown} */ (fs));
-  f.readFileSync = wrapFs(raw.readFileSync, "readFileSync", (_a, r) =>
-    sizeOf(r),
+  f.readFileSync = wrapFs(
+    raw.readFileSync,
+    "readFileSync",
+    (_a, r) => sizeOf(r),
+    (a) => countNonRegularRead("readFileSync", a[0], statTarget(a[0])),
+  );
+  // openSync transfers no bytes, so it is never a bigSyncFs event; it is
+  // wrapped only to classify the target of a read open before the open can
+  // block (a FIFO with no writer blocks inside open()).
+  f.openSync = wrapFs(
+    raw.openSync,
+    "openSync",
+    () => 0,
+    (a) => {
+      if (opensForRead(a[1]))
+        countNonRegularRead("openSync", a[0], statTarget(a[0]));
+    },
   );
   // C3 + C4 for the synchronous write: the record and the big-write check are
   // the same call, so the previous content is read once, before the write.
@@ -704,8 +838,11 @@ function run() {
     }
   });
   // readSync and writeSync report the bytes transferred as their return value.
-  f.readSync = wrapFs(raw.readSync, "readSync", (_a, r) =>
-    typeof r === "number" ? r : 0,
+  f.readSync = wrapFs(
+    raw.readSync,
+    "readSync",
+    (_a, r) => (typeof r === "number" ? r : 0),
+    (a) => countNonRegularRead("readSync", a[0], statTarget(a[0])),
   );
   f.writeSync = wrapFs(raw.writeSync, "writeSync", (a, r) =>
     typeof r === "number" && r > 0 ? r : sizeOf(a[1]) || sizeOf(a[2]),

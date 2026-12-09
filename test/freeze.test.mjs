@@ -43,7 +43,9 @@ const tempDir = (name) => fs.mkdtempSync(path.join(dir, `${name}-`));
  * Runs a script under the probe in a fresh package directory, so attribution
  * has a root to charge.
  * @param {string} body script source
- * @param {{ armed?: boolean, bigFsKb?: number, sampleMs?: number }} [o]
+ * @param {{ armed?: boolean, bigFsKb?: number, sampleMs?: number, stdin?: string }} [o]
+ *   stdin: write this to the probe process's stdin, then close it. The default
+ *   is /dev/null, which is what makes /dev/stdin exempt by device number.
  * @returns {Promise<{ events: any[], stderr: string, outFile: string, pkg: string }>}
  */
 async function runProbe(body, o = {}) {
@@ -77,9 +79,12 @@ async function runProbe(body, o = {}) {
   await new Promise((resolve) => {
     const p = spawn(process.execPath, [script], {
       env,
-      stdio: ["ignore", "ignore", "pipe"],
+      stdio: [o.stdin === undefined ? "ignore" : "pipe", "ignore", "pipe"],
     });
-    p.stderr.on("data", () => {});
+    p.stderr?.on("data", () => {});
+    // A pipe-backed stdin is the incident's shape: /dev/stdin is a pipe, and a
+    // read-to-EOF returns only because the parent closes its end.
+    if (o.stdin !== undefined) p.stdin?.end(o.stdin);
     p.on("exit", () => resolve(undefined));
   });
   const events = fs.existsSync(outFile)
@@ -567,6 +572,50 @@ test("aggregateRuns: one run passes through, counts are the worst run, timings a
   assert.equal(m.blocks.over75, 1);
 });
 
+test("a non-regular read is counted in its phase, owner and call site, and carried by the delta", () => {
+  const s = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready", pid: 1 },
+    {
+      t: 1,
+      phase: "startup",
+      kind: "syncNonRegularRead",
+      owner: "fx",
+      api: "readFileSync",
+      path: "/dev/stdin",
+      target: "char-device",
+      callSite: "/ext/index.js:3:1",
+    },
+    {
+      t: 2,
+      phase: "idle",
+      kind: "syncNonRegularRead",
+      owner: "fx",
+      api: "readSync",
+      path: "fd:0",
+      target: "fifo",
+      callSite: "/ext/index.js:9:1",
+    },
+    { t: 3, phase: "idle", kind: "phase", to: "idle", startupMs: 3 },
+  ]);
+  assert.equal(s.startup.syncNonRegularRead, 1);
+  assert.equal(s.idle.syncNonRegularRead, 1);
+  assert.equal(s.total.syncNonRegularRead, 2);
+  assert.equal(s.owners.fx.syncNonRegularRead, 2);
+  const sites = s.callSites.filter((x) => x.kind === "syncNonRegularRead");
+  assert.equal(sites.length, 2);
+  assert.ok(sites.every((x) => x.owner === "fx"));
+  // the counter is not a block-spanning class: the never-acceptable count is
+  // the evidence, and a gap it covers stays a block whose rule is unchanged
+  assert.equal(s.blocks.byPhase.startup.qualifiedSpanning, 0);
+
+  const vanilla = summarizeFreeze([
+    { t: 0, phase: "startup", kind: "ready", pid: 2 },
+    { t: 1, phase: "startup", kind: "phase", to: "idle", startupMs: 1 },
+  ]);
+  const row = freezeDelta(s, vanilla, "startup").find((r) => r.owner === "fx");
+  assert.equal(row?.delta.syncNonRegularRead, 1);
+});
+
 test("parseFreezeArgs: defaults, scenarios, and the validations that matter", () => {
   const a = parseFreezeArgs(["--extension", "./ext.ts"]);
   assert.deepEqual(a.extensions, ["./ext.ts"]);
@@ -706,6 +755,140 @@ fs.rmSync(dir, { recursive: true, force: true });
     ["writeFileSync", 2048],
   ]);
   assert.ok(fsEvents.every((e) => e.owner === "fx-probe"));
+});
+
+test("probe: a sync read of /dev/stdin counts when it is a pipe and is exempt when it is /dev/null", async () => {
+  // The incident's shape: inside pi /dev/stdin is pi's own terminal (a char
+  // device), and in RPC mode its RPC pipe. A pipe here proves the read is
+  // classified before it, and counted; the parent closes its end so the read
+  // returns, because the counter must not need the suite to hang.
+  const piped = await runProbe(
+    `
+import fs from "node:fs";
+const text = fs.readFileSync("/dev/stdin", "utf8");
+if (text !== "from-pi") throw new Error("read " + JSON.stringify(text));
+`,
+    { stdin: "from-pi" },
+  );
+  const reads = piped.events.filter((e) => e.kind === "syncNonRegularRead");
+  assert.equal(reads.length, 1, JSON.stringify(piped.events));
+  assert.equal(reads[0].api, "readFileSync");
+  assert.equal(reads[0].path, "/dev/stdin");
+  // What fd 0 is depends on the parent: node wires stdio "pipe" through a
+  // socketpair, a shell may hand over a FIFO, and pi's own terminal (the
+  // incident) is a char device. All three are the class; none is a file.
+  assert.ok(
+    ["fifo", "socket", "char-device"].includes(reads[0].target),
+    JSON.stringify(reads[0]),
+  );
+  assert.equal(reads[0].owner, "fx-probe");
+  assert.match(String(reads[0].callSite), /probe-case\.mjs:3:/);
+
+  // /dev/null is the one exemption, and stdin is /dev/null when it is ignored:
+  // the same path, resolved through /proc/self/fd/0, must count nothing.
+  const nul = await runProbe(`
+import fs from "node:fs";
+const text = fs.readFileSync("/dev/stdin", "utf8");
+if (text !== "") throw new Error("read " + JSON.stringify(text));
+`);
+  assert.equal(
+    nul.events.filter((e) => e.kind === "syncNonRegularRead").length,
+    0,
+    JSON.stringify(nul.events),
+  );
+});
+
+test("probe: a FIFO read, its open and a readSync on its fd are counted", async () => {
+  const { events } = await runProbe(`
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-probe-fifo-"));
+const fifo = path.join(dir, "pipe");
+const mk = spawn("mkfifo", [fifo]);
+await new Promise((r) => mk.on("exit", r));
+const write = (text) => {
+  const w = spawn("sh", ["-c", "printf %s \\"$PMB_PROBE_TEXT\\" > \\"$PMB_PROBE_FIFO\\""], {
+    stdio: "ignore",
+    env: { ...process.env, PMB_PROBE_TEXT: text, PMB_PROBE_FIFO: fifo },
+  });
+  return new Promise((r) => w.on("close", r));
+};
+const first = write("hello");
+const text = fs.readFileSync(fifo, "utf8");
+if (text !== "hello") throw new Error("readFileSync " + JSON.stringify(text));
+await first;
+const second = write("world");
+const fd = fs.openSync(fifo, "r");
+const buf = Buffer.alloc(5);
+const n = fs.readSync(fd, buf, 0, 5, null);
+fs.closeSync(fd);
+if (n !== 5 || buf.toString() !== "world") throw new Error("readSync " + n);
+await second;
+`);
+  const reads = events.filter((e) => e.kind === "syncNonRegularRead");
+  assert.deepEqual(
+    reads.map((e) => e.api).sort(),
+    ["openSync", "readFileSync", "readSync"],
+    JSON.stringify(events),
+  );
+  for (const e of reads) {
+    assert.equal(e.target, "fifo", JSON.stringify(e));
+    assert.equal(e.owner, "fx-probe");
+    // readSync carries an fd, not a path: the fd is what was classified
+    assert.match(
+      String(e.path),
+      e.api === "readSync" ? /^fd:\d+$/ : /pipe$/,
+      JSON.stringify(e),
+    );
+  }
+});
+
+test("probe: a char device and a unix socket are counted, a regular file and /dev/null are not", async () => {
+  const { events } = await runProbe(`
+import fs from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+fs.readFileSync(import.meta.filename);
+fs.readFileSync("/dev/null");
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-probe-sock-"));
+const sock = path.join(dir, "s");
+const server = net.createServer();
+await new Promise((r) => server.listen(sock, r));
+try {
+  fs.readFileSync(sock);
+} catch {
+  // open() on a socket file fails; the count is taken before it does
+}
+await new Promise((r) => server.close(r));
+// /dev/zero is a char device: opening it is the read that never ends, since
+// reading it never returns EOF. Only the open is done.
+fs.closeSync(fs.openSync("/dev/zero", "r"));
+`);
+  const reads = events.filter((e) => e.kind === "syncNonRegularRead");
+  assert.deepEqual(
+    reads.map((e) => [e.api, e.target]).sort(),
+    [
+      ["openSync", "char-device"],
+      ["readFileSync", "socket"],
+    ],
+    JSON.stringify(events),
+  );
+});
+
+test("probe: openSync counts a read mode only", async () => {
+  const { events } = await runProbe(`
+import fs from "node:fs";
+fs.closeSync(fs.openSync("/dev/zero", "w"));
+fs.closeSync(fs.openSync("/dev/zero", fs.constants.O_WRONLY));
+fs.closeSync(fs.openSync("/dev/zero", fs.constants.O_RDONLY));
+`);
+  const reads = events.filter((e) => e.kind === "syncNonRegularRead");
+  assert.equal(reads.length, 1, JSON.stringify(events));
+  assert.equal(reads[0].api, "openSync");
+  assert.equal(reads[0].target, "char-device");
 });
 
 test("probe: unarmed processes write nothing (the token is the one-shot arm)", async () => {

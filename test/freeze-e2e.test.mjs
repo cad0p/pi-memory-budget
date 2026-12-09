@@ -28,7 +28,7 @@ const fx = (/** @type {string} */ n) =>
 /**
  * @param {string[]} args
  * @param {Record<string, string>} [env]
- * @returns {{ status: number | null, json: any, md: string, stderr: string }}
+ * @returns {{ status: number | null, json: any, md: string, stdout: string, stderr: string }}
  */
 function runFreeze(args, env = {}) {
   const json = path.join(dir, `r-${Math.random().toString(36).slice(2)}.json`);
@@ -61,6 +61,7 @@ function runFreeze(args, env = {}) {
     status: r.status,
     json: out,
     md: fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "",
+    stdout: r.stdout,
     stderr: r.stderr,
   };
 }
@@ -260,6 +261,93 @@ test(
 );
 
 test(
+  "a sync read of a FIFO that a helper writes to is counted as syncNonRegularRead",
+  { skip, timeout: 600000 },
+  () => {
+    const scratch = fs.mkdtempSync(path.join(dir, "fifo-"));
+    const fifo = path.join(scratch, "pipe");
+    const mk = spawnSync("mkfifo", [fifo]);
+    assert.equal(mk.status, 0, String(mk.stderr));
+    const r = runFreeze([
+      "--extension",
+      fx("ext-nonregular.js"),
+      "--env",
+      `PMB_E2E_FIFO=${fifo}`,
+    ]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    const counts = ownerCounts(r.json, "fx-freeze");
+    assert.equal(
+      counts.syncNonRegularRead,
+      1,
+      `one readFileSync of a FIFO must count once: ${JSON.stringify(counts)}\n${r.md}`,
+    );
+    assert.equal(
+      counts.bigSyncFs,
+      0,
+      "the FIFO read is not a size-based event",
+    );
+    assert.equal(counts.syncSpawn, 0);
+    // the helper writer is an async subprocess; the read is the extension's
+    assert.equal(counts.asyncSpawn, 1);
+    const site = r.json.scenarios.fresh.candidate.callSites.find(
+      (/** @type {any} */ s) => s.kind === "syncNonRegularRead",
+    );
+    assert.match(String(site.path), /pipe$/);
+    assert.equal(site.target, "fifo");
+    assert.match(String(site.callSite), /ext-nonregular\.js:\d+:\d+$/);
+    // vanilla loads no extension, so the read cannot exist there
+    assert.equal(
+      "fx-freeze" in r.json.scenarios.fresh.vanilla.ownersByPhase.startup,
+      false,
+      "vanilla must not own the fixture's read",
+    );
+  },
+);
+
+test(
+  "the FIFO read fails the gate at the hard-zero default, and --record refuses it",
+  { skip, timeout: 600000 },
+  () => {
+    const scratch = fs.mkdtempSync(path.join(dir, "fifo-gate-"));
+    const fifo = path.join(scratch, "pipe");
+    const mk = spawnSync("mkfifo", [fifo]);
+    assert.equal(mk.status, 0, String(mk.stderr));
+    const cfg = freezeConfig("gate-nonregular.json", { scenarios: ["fresh"] });
+    const r = runFreeze([
+      "--extension",
+      fx("ext-nonregular.js"),
+      "--env",
+      `PMB_E2E_FIFO=${fifo}`,
+      "--config",
+      cfg,
+      "--record",
+    ]);
+    // 1 is the recording verdict: it refused a never-acceptable count and left
+    // it for a human.
+    assert.equal(r.status, 1, `${r.stderr}\n${r.md}`);
+    assert.match(
+      r.stdout,
+      /Not recorded: fx-freeze\.fresh\.syncNonRegularRead = 1 — .*never-acceptable class/,
+    );
+    const written = JSON.parse(fs.readFileSync(cfg, "utf8"));
+    assert.equal(
+      written.freeze.expect?.["fx-freeze"]?.fresh?.syncNonRegularRead,
+      undefined,
+      "a never-acceptable count is never written",
+    );
+    const row = r.json.gate.checks.find(
+      (/** @type {any} */ c) => c.id === "fx-freeze.fresh.syncNonRegularRead",
+    );
+    assert.ok(row, JSON.stringify(r.json.gate.checks));
+    assert.equal(row.measured, 1);
+    assert.equal(row.expected, 0);
+    assert.equal(row.status, "FAIL");
+    assert.match(String(row.note), /never-acceptable class/);
+    assert.match(r.md, /^## Freeze check: FAIL/);
+  },
+);
+
+test(
   "a 400 ms main-thread busy loop shows up as a qualified block over the gate",
   { skip, timeout: 600000 },
   () => {
@@ -313,14 +401,18 @@ test(
   () => {
     const r = runFreeze(["--extension", fx("ext-clean.js")]);
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
-    assert.deepEqual(baseCounts(ownerCounts(r.json, "fx-freeze")), {
+    // The fixture reads a regular file and /dev/null: exactly the reads that
+    // must not count, so "0" here is a measurement, not an absence of reads.
+    const counts = ownerCounts(r.json, "fx-freeze");
+    assert.deepEqual(baseCounts(counts), {
       syncSpawn: 0,
       asyncSpawn: 0,
       bigSyncFs: 0,
     });
+    assert.equal(counts.syncNonRegularRead ?? 0, 0, JSON.stringify(counts));
     assert.match(
       r.md,
-      /No sync subprocess, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted/,
+      /No sync subprocess, synchronous non-regular fs read, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted/,
     );
   },
 );

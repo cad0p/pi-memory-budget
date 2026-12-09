@@ -29,7 +29,7 @@ export const FREEZE_PROVIDER = fileURLToPath(
  * @typedef {object} FreezeEvent
  * @property {number} t ms since the probe loaded
  * @property {import("./freeze-scenarios.mjs").FreezePhase} phase
- * @property {string} kind "ready" | "phase" | "syncSpawn" | "asyncSpawn" | "bigSyncFs" | "block" | "summary"
+ * @property {string} kind "ready" | "phase" | "syncSpawn" | "asyncSpawn" | "bigSyncFs" | "syncNonRegularRead" | "block" | "summary"
  * @property {string} [owner] attributed owner id, "pi-core", "node", "unknown" or "any"
  * @property {string | null} [callSite] first frame inside the owner's root
  * @property {number} [ms] duration for the sync counters, measured gap for a block
@@ -43,6 +43,8 @@ export const FREEZE_PROVIDER = fileURLToPath(
  * @property {string} [api]
  * @property {string} [command]
  * @property {string} [path]
+ * @property {"char-device" | "fifo" | "socket"} [target] the type of a
+ *   synchronous read target that is not a regular file
  * @property {string} [ownerFrom]
  * @property {string} [spanKind]
  * @property {string} [spanApi]

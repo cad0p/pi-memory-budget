@@ -21,6 +21,7 @@ export const FREEZE_GATE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
   "bigSyncFs",
+  "syncNonRegularRead",
   "identicalRewrites",
   "longLivedTimers",
   "providerRegistrations",
@@ -35,7 +36,14 @@ export const FREEZE_OWNER_COUNTERS = Object.freeze(
 );
 
 /**
- * The never-acceptable class: 0 unless the extension declares otherwise.
+ * The never-acceptable classes: 0 unless the extension declares otherwise.
+ *
+ * `syncNonRegularRead` is here because a synchronous read of a character
+ * device, a FIFO or a socket is a call that can block the main thread forever:
+ * reading `/dev/stdin` inside pi reads pi's own terminal (or its RPC pipe in
+ * RPC mode) to EOF, and a FIFO with no writer blocks inside open(). On
+ * 2026-12-09 that froze a session twice. There is no size to budget and no gap
+ * to sample — the call need not return — so the only sound maximum is 0.
  *
  * `qualifiedBlocks` is in here because a main-thread block is never acceptable,
  * but with one difference the measurement forced: on ubuntu-latest pi's own
@@ -47,6 +55,7 @@ export const FREEZE_OWNER_COUNTERS = Object.freeze(
  */
 export const FREEZE_DEFAULT_LIMITS = Object.freeze({
   syncSpawn: 0,
+  syncNonRegularRead: 0,
   qualifiedBlocks: 0,
 });
 
