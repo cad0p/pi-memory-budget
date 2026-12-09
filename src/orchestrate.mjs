@@ -7,7 +7,7 @@ import path from "node:path";
 import { evaluate } from "./budget.mjs";
 import { caseShape, caseSizeMultiplier } from "./cases.mjs";
 import { ensureFixture } from "./fixture.mjs";
-import { GC_HARNESS, piVersion, resolvePi } from "./pi.mjs";
+import { GC_HARNESS, piVersion, resolveIsolation, resolvePi } from "./pi.mjs";
 import { hasSmaps, measurePlatform } from "./platform.mjs";
 import { measureRun } from "./runner.mjs";
 import { runSetup } from "./setup.mjs";
@@ -69,6 +69,18 @@ export async function runBudget(o, hooks = {}) {
       `candidate pi ${candidateVersion} (${candidatePi.source}: ${candidatePi.command})`,
     );
   }
+  // Isolation flags come from the pis themselves (issue #34): a flag the CLI
+  // does not advertise kills the process before it says anything, and when the
+  // two sides are different builds the intersection is passed to both, so the
+  // comparison isolates exactly as much on each side.
+  const isoSides = [
+    { name: samePi ? "pi" : "vanilla/baseline pi", pi: referencePi },
+    ...(samePi ? [] : [{ name: "candidate pi", pi: candidatePi }]),
+  ];
+  const { selection: isolation, notes: isolationNotes } =
+    await resolveIsolation(isoSides, o.cwd);
+  for (const note of isolationNotes) log(note);
+  log(`isolation: ${isolation.flags.join(" ")} (${isolation.source})`);
   // Issue #10: the checks read the deduplicated metric where smaps exists.
   // Everywhere else the sampler can only sum RSS, which charges a forked node
   // child for the node binary pi already maps, so nothing is decided there.
@@ -166,6 +178,7 @@ export async function runBudget(o, hooks = {}) {
             settleMinSec: o.settleMin,
             releaseSec: o.budgets.spikeReleaseSeconds,
             extraArgs: o.piArgs,
+            isolationFlags: isolation.flags,
             metric,
           });
           const anon =
@@ -227,6 +240,10 @@ export async function runBudget(o, hooks = {}) {
       comparison: o.baselinePi !== undefined || o.candidatePi !== undefined,
       same: samePi,
     },
+    // The isolation the run achieved: flags passed, flags skipped with what
+    // each one costs, per-pi probe results and whether the set was probed or
+    // fell back to all of them. Partial isolation is recorded, never implied.
+    isolation,
     fixtures,
     platform: `${measurePlatform()}-${process.arch}, node ${process.version}, ${os.cpus().length} cpus`,
     metric,

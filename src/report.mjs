@@ -113,6 +113,15 @@ export function renderMarkdown(input) {
     `${piLine(meta)}, ${meta.platform}, ${meta.runs} run(s) per configuration (median), ${meta.windowSec}s minimum window, steady = median of the settled ${meta.steadySec}s (range < 5 MB in the measured metric, settle capped at ${meta.settleMaxSec}s). Deltas are candidate minus vanilla pi in the same job, over the pi pid plus every descendant. Values in MB.`,
     "",
   );
+  const isolation =
+    /** @type {{ skipped?: { flag: string, what: string }[], source?: string } | undefined} */ (
+      meta.isolation
+    );
+  if (isolation?.skipped?.length)
+    out.push(
+      `Isolation is partial: ${isolation.skipped.map((s) => `\`${s.flag}\` (${s.what})`).join(", ")} is not advertised by this pi, so it was not passed to either configuration — both sides carry the same cost and the delta cancels it, but the absolute numbers include whatever the machine has. See \`meta.isolation\` in the JSON.`,
+      "",
+    );
   out.push(
     meta.gc === false
       ? "GC normalization is OFF (--no-gc): settled RSS includes whatever garbage was uncollected when the window was sampled."

@@ -77,6 +77,8 @@ export const FREEZE_PROVIDER = fileURLToPath(
  * @property {string} cwd
  * @property {NodeJS.ProcessEnv} env
  * @property {string} outFile JSONL the probe appends its events to
+ * @property {string[]} [isolationFlags] the isolation flags this pi advertises
+ *   (from resolveIsolation; default: all of them)
  * @property {{ id: string, root: string }[]} roots
  * @property {string[]} piRoots
  * @property {string[]} [c4Roots] dirs whose writes are compared for identical
@@ -147,6 +149,7 @@ export async function measureFreeze(spec) {
         ? [FREEZE_HARNESS, FREEZE_PROVIDER]
         : [FREEZE_HARNESS],
       sessionFile: spec.sessionFile,
+      isolationFlags: spec.isolationFlags,
       extraArgs: [
         ...(scripted ? ["--provider", "pmb", "--model", "script"] : []),
         ...(spec.extraArgs ?? []),
@@ -284,10 +287,24 @@ export async function measureFreeze(spec) {
     while (readyMs === null && !exited && performance.now() < deadline)
       await sleep(20);
     if (spawnError) throw spawnError;
-    if (readyMs === null)
+    if (readyMs === null) {
+      // Two different failures, two different messages. A pi that is gone
+      // never answers, so waiting out readyTimeoutMs would only delay the
+      // report; a pi that is alive and silent is the timeout the budget is
+      // for. Either way the exit code and the stderr tail are the evidence a
+      // reader needs, and the CLI turns this into exit 2 at once.
+      const tail = stderrTail.trim();
+      const stderrNote = tail
+        ? `\npi stderr:\n${tail}`
+        : "\npi wrote nothing to stderr";
+      if (exited)
+        throw new Error(
+          `pi exited (${exitSignal ? `signal ${exitSignal}` : `code ${String(exitCode)}`}) ${exitT === null ? "before the run ended" : `${((exitT ?? 0) * 1000).toFixed(0)} ms after spawn`} without answering RPC get_state: the ${scenario} run was not measured${stderrNote}`,
+        );
       throw new Error(
-        `pi did not answer RPC get_state within ${readyTimeoutMs} ms${exited ? ` (exited after ${((exitT ?? 0) * 1000).toFixed(0)} ms)` : ""}\n${stderrTail}`,
+        `pi did not answer RPC get_state within ${readyTimeoutMs} ms and is still running: the ${scenario} run cannot be measured${stderrNote}`,
       );
+    }
     // Scenario driver: the phase is opened by the harness command, not by the
     // runner, so the counts land where the work happened.
     let expectedExit = false;

@@ -144,6 +144,36 @@ test("measureRun samples RSS, pings, passes cwd/env/args and leaves no process b
   assert.equal(alive(info.pid), false, "pi process is gone after the run");
 });
 
+test("measureRun passes only the isolation flags the pi advertises", async () => {
+  const log = path.join(dir, "log-iso.json");
+  await measureRun({
+    pi,
+    extensions: ["/ext/one.ts"],
+    sessionFile: null,
+    cwd: dir,
+    // issue #34: a pi 0.84.1 has no --no-mcp, so the runner is given the
+    // subset its --help names instead of a hardcoded list.
+    isolationFlags: ["-ne", "-ns", "-np", "--no-themes", "-nc"],
+    env: { ...process.env, FAKE_PI_MB: "10", FAKE_PI_LOG: log },
+    windowSec: 2,
+    steadySec: 1,
+  });
+  const info = JSON.parse(fs.readFileSync(log, "utf8"));
+  assert.deepEqual(info.argv, [
+    "--mode",
+    "rpc",
+    "--no-session",
+    "-ne",
+    "-ns",
+    "-np",
+    "--no-themes",
+    "-nc",
+    "-e",
+    "/ext/one.ts",
+  ]);
+  assert.equal(info.argv.includes("--no-mcp"), false);
+});
+
 test("measureRun reports descendant processes separately and kills them too", async () => {
   const log = path.join(dir, "log2.json");
   const r = await measureRun({

@@ -981,6 +981,122 @@ test("measureFreeze runs pi with the probe, waits for the first reply, and stops
   assert.equal(alive.stdout.trim(), "", "the pi process is gone after the run");
 });
 
+test("measureFreeze passes only the isolation flags its pi advertises (issue #34)", async () => {
+  const outFile = path.join(dir, "iso-events.jsonl");
+  const log = path.join(dir, "iso-log.json");
+  const r = await measureFreeze({
+    pi: { command: process.execPath, args: [fakePi] },
+    extensions: ["/ext/one.ts"],
+    sessionFile: null,
+    cwd: root,
+    env: { ...process.env, FAKE_PI_LOG: log, FAKE_PI_MB: "0" },
+    outFile,
+    roots: [{ id: "fx", root: "/ext" }],
+    piRoots: [],
+    idleMs: 300,
+    // What resolveIsolation returns for a pi 0.84.1: no --no-mcp.
+    isolationFlags: ["-ne", "-ns", "-np", "--no-themes", "-nc"],
+  });
+  const info = JSON.parse(fs.readFileSync(log, "utf8"));
+  assert.deepEqual(info.argv.slice(0, 8), [
+    "--mode",
+    "rpc",
+    "--no-session",
+    "-ne",
+    "-ns",
+    "-np",
+    "--no-themes",
+    "-nc",
+  ]);
+  assert.equal(info.argv.includes("--no-mcp"), false);
+  assert.ok(r.probed, JSON.stringify(r.events));
+});
+
+test("measureFreeze fails fast with pi's exit code and stderr when pi dies before the first reply", async () => {
+  const t0 = Date.now();
+  // The stand-in advertises five flags and rejects --no-mcp with pi's own
+  // error, so this is the pi 0.84.1 shape: the process is gone before the
+  // first RPC reply.
+  await assert.rejects(
+    measureFreeze({
+      pi: { command: process.execPath, args: [fakePi] },
+      extensions: [],
+      sessionFile: null,
+      cwd: root,
+      env: {
+        ...process.env,
+        FAKE_PI_MB: "0",
+        FAKE_PI_HELP_FLAGS: "-ne -ns -np --no-themes -nc",
+      },
+      outFile: path.join(dir, "dead-events.jsonl"),
+      roots: [],
+      piRoots: [],
+      idleMs: 100,
+      readyTimeoutMs: 90000,
+      isolationFlags: ["-ne", "-ns", "-np", "--no-themes", "--no-mcp", "-nc"],
+    }),
+    (/** @type {Error} */ e) => {
+      assert.match(e.message, /pi exited \(code 1\)/);
+      assert.match(e.message, /without answering RPC get_state/);
+      assert.match(e.message, /pi stderr:\nError: Unknown option: --no-mcp/);
+      return true;
+    },
+  );
+  assert.ok(
+    Date.now() - t0 < 10000,
+    `reported in ${Date.now() - t0} ms, not readyTimeoutMs (90000)`,
+  );
+});
+
+test("the freeze command exits 2 at once, naming pi's exit code and stderr, when pi rejects a flag", () => {
+  const deadPi = path.join(dir, "dead-pi.mjs");
+  fs.writeFileSync(
+    deadPi,
+    [
+      `import { ISOLATION_FLAGS } from ${JSON.stringify(new URL("../src/pi.mjs", import.meta.url).href)};`,
+      "const argv = process.argv.slice(2);",
+      "if (argv.includes('--help')) {",
+      "  const lines = ISOLATION_FLAGS.map((f) => '  ' + f.flag + '   disabled');",
+      "  process.stdout.write(lines.join('\\n') + '\\n');",
+      "  process.exit(0);",
+      "}",
+      "process.stderr.write('Error: Unknown option: --no-mcp\\n');",
+      "process.exit(1);",
+      "",
+    ].join("\n"),
+  );
+  const extension = path.join(dir, "ext.js");
+  fs.writeFileSync(extension, "export default function () {}\n");
+  const t0 = Date.now();
+  const r = spawnSync(
+    process.execPath,
+    [
+      path.join(root, "src", "cli.mjs"),
+      "freeze",
+      "--pi",
+      `${process.execPath} ${deadPi}`,
+      "--extension",
+      extension,
+      "--cwd",
+      dir,
+      "--fixtures-dir",
+      path.join(dir, "fixtures"),
+      "--scenarios",
+      "fresh",
+      "--runs",
+      "1",
+      "--json",
+      path.join(dir, "dead.json"),
+    ],
+    { encoding: "utf8", timeout: 120000 },
+  );
+  assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`);
+  assert.match(r.stderr, /pi exited \(code 1\)/);
+  assert.match(r.stderr, /without answering RPC get_state/);
+  assert.match(r.stderr, /Error: Unknown option: --no-mcp/);
+  assert.ok(Date.now() - t0 < 30000, "no wait on readyTimeoutMs");
+});
+
 test("C4: an identical rewrite is counted once, a changed one is not", async () => {
   const { events } = await runProbe(`
     import fs from "node:fs";
