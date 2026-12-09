@@ -20,10 +20,15 @@ All notable changes to this project will be documented in this file.
 - Drive reload, shutdown and timer phases as freeze scenarios (closes #22) ([#27](https://github.com/cad0p/pi-memory-budget/pull/27))
 - Answer freeze turns with a scripted provider and drive a child (closes #23) ([#28](https://github.com/cad0p/pi-memory-budget/pull/28))
 - Profile a phase so a block with no call site is attributable (closes #24) ([#29](https://github.com/cad0p/pi-memory-budget/pull/29))
+- Count synchronous reads of non-regular files (closes #31) ([#33](https://github.com/cad0p/pi-memory-budget/pull/33))
 
 ### 🐛 Bug Fixes
 
 - RSS breakdown per sample and a pinned malloc mmap threshold for the long cases (closes #7) ([#8](https://github.com/cad0p/pi-memory-budget/pull/8))
+
+### 📚 Documentation
+
+- The startup profile and what it attributes ([#30](https://github.com/cad0p/pi-memory-budget/pull/30))
 
 
 ## [0.1.0] - 2026-11-19
