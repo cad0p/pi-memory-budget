@@ -19,7 +19,7 @@ import {
   assessScenario,
   FREEZE_VALIDITY_DEFAULTS,
 } from "./freeze-validity.mjs";
-import { piVersion, resolvePi } from "./pi.mjs";
+import { piVersion, resolveIsolation, resolvePi } from "./pi.mjs";
 import { measurePlatform } from "./platform.mjs";
 import { runSetup } from "./setup.mjs";
 
@@ -84,6 +84,13 @@ export async function runFreeze(o, hooks = {}) {
   const pi = resolvePi({ pi: o.pi, cwd: o.cwd });
   const version = await piVersion(pi, o.cwd);
   log(`pi ${version} (${pi.source}: ${pi.command})`);
+  // The isolation flags are the ones this pi advertises, not the ones this
+  // package was written against: a flag the CLI does not know kills the
+  // process before the first reply (issue #34).
+  const { selection: isolation, notes: isolationNotes } =
+    await resolveIsolation([{ name: "pi", pi }], o.cwd);
+  for (const note of isolationNotes) log(note);
+  log(`isolation: ${isolation.flags.join(" ")} (${isolation.source})`);
 
   const roots = extensionRoots(o.extensions);
   const piDirs = piRoots(pi, o.cwd);
@@ -192,6 +199,7 @@ export async function runFreeze(o, hooks = {}) {
             bigFsKb: o.bigFsKb,
             sampleMs: o.sampleMs,
             extraArgs: o.piArgs,
+            isolationFlags: isolation.flags,
             profile: o.profile,
             scenario,
             script:
@@ -289,6 +297,12 @@ export async function runFreeze(o, hooks = {}) {
     piVersion: version,
     piSource: pi.source,
     piCommand: { command: pi.command, args: pi.args },
+    // What the run did about isolation: the flags passed, the ones this pi
+    // does not advertise and why (each with what the measurement loses), and
+    // whether the set came from `pi --help` or the fallback. A reader of a
+    // report must be able to see that the isolation was partial.
+    isolation,
+
     platform: `${measurePlatform()}-${process.arch}, node ${process.version}`,
     scenarios: o.scenarios,
     runs: o.runs,

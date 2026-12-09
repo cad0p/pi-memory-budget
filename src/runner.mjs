@@ -73,6 +73,8 @@ const SETTLE_RANGE_MB = 5;
  * @property {string | null} sessionFile
  * @property {string} cwd
  * @property {NodeJS.ProcessEnv} env
+ * @property {string[]} [isolationFlags] the isolation flags this pi advertises
+ *   (from resolveIsolation; default: all of them)
  * @property {number} windowSec minimum sampling window
  * @property {number} steadySec settled-window length for steady RSS
  * @property {number} [settleMaxSec] cap on the quiescence wait (default 120)
@@ -127,6 +129,7 @@ export async function measureRun(spec) {
       harnessExtensions: useGc ? spec.harnessExtensions : undefined,
       sessionFile: spec.sessionFile,
       extraArgs: spec.extraArgs,
+      isolationFlags: spec.isolationFlags,
     }),
   ];
   // --expose-gc through NODE_OPTIONS reaches the node runtime whichever way pi

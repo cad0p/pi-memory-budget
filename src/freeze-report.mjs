@@ -197,6 +197,15 @@ export function renderFreezeMarkdown(input) {
     `Counts are event counts, not timings, so they do not move with machine load. The probe is preloaded with \`NODE_OPTIONS=--import\` and armed by a one-shot token it deletes, so node processes pi spawns are never probed. \`startup\` ends at the first RPC \`get_state\` reply (pi answers only after sessions are bound); everything after it is \`idle\` and reported separately. The probe closes the phase itself; there is no runner-side fallback cut, because the runner measures from spawn and the probe from process start, and a cut across those two clocks silently charges idle work to startup. An event is attributed to the nearest \`package.json\` directory of the \`-e\` path it came from, its \`node_modules\` included; \`pi-core\`, \`node\` and \`unknown\` are reported and never charged to an extension. A dependency hoisted outside that directory (a pnpm store) cannot be traced to its user and lands in \`unknown\`: its call sites are listed, and the limitation is documented in the README.`,
     "",
   );
+  const isolation =
+    /** @type {{ skipped?: { flag: string, what: string }[], source?: string } | undefined} */ (
+      meta.isolation
+    );
+  if (isolation?.skipped?.length)
+    out.push(
+      `Isolation is partial: ${isolation.skipped.map((s) => `\`${s.flag}\` (${s.what})`).join(", ")} is not advertised by this pi, so it was not passed to either configuration — both sides carry the same cost and the delta cancels it. \`meta.isolation\` names the pi that lacks each flag.`,
+      "",
+    );
   out.push(
     evaluation
       ? `The gate reads the scenario's own phase, candidate minus vanilla, per owner: \`syncSpawn\` and \`syncNonRegularRead\` are never acceptable unless an extension declares a maximum for them in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and a count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate. \`qualifiedBlocks\` is judged only on runs whose own validity signals say the host was quiet (see *Validity* below), and a block no counted sync call spans must be seen in ${String(meta.repeat ?? 2)} valid runs before it can fail a build: a run that cannot decide returns INCONCLUSIVE, never a PASS from noise and never a FAIL from a loaded machine.`

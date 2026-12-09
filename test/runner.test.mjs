@@ -125,8 +125,27 @@ test("measureRun samples RSS, pings, passes cwd/env/args and leaves no process b
   ]);
   assert.equal(fs.realpathSync(info.cwd), fs.realpathSync(dir));
   assert.equal(info.env, "probe");
-  assert.ok(r.settled, "fake pi is flat after allocation: settles");
-  assert.ok(r.steadyMb !== null && r.steadyMb > 60, `steady ${r.steadyMb}`);
+  // The message carries what a failure needs: the stand-in's own record of what
+  // it held, when the window closed, and every sample. A bare "steady 50.7"
+  // (ubuntu CI, 2026-12-09) cannot be told apart from "the buffer never
+  // arrived" or "the window closed before it did".
+  const diagnostic = `steady ${r.steadyMb} spike ${r.spikeMb} settled ${r.settled} windowEnd ${r.windowEndSec.toFixed(2)}s, the stand-in held ${info.held} bytes`;
+  assert.ok(
+    r.settled,
+    `fake pi is flat after allocation: settles (${diagnostic})`,
+  );
+  assert.ok(
+    r.steadyMb !== null && r.steadyMb > 60,
+    `${diagnostic}\nsamples [t, summed, dedup]: ${JSON.stringify(
+      r.samples.map((s) => [
+        Number(s.t.toFixed(2)),
+        Number(s.rss.toFixed(1)),
+        s.dedup === null || s.dedup === undefined
+          ? null
+          : Number(s.dedup.toFixed(1)),
+      ]),
+    )}`,
+  );
   assert.ok(
     r.spikeMb >= r.steadyMb &&
       r.steadyMb !== null &&
@@ -142,6 +161,36 @@ test("measureRun samples RSS, pings, passes cwd/env/args and leaves no process b
   assert.ok(r.maxGapMs > 0 && r.maxGapMs < 1500, `gap ${r.maxGapMs}`);
   assert.ok(r.readyMs !== null && r.readyMs < 3000);
   assert.equal(alive(info.pid), false, "pi process is gone after the run");
+});
+
+test("measureRun passes only the isolation flags the pi advertises", async () => {
+  const log = path.join(dir, "log-iso.json");
+  await measureRun({
+    pi,
+    extensions: ["/ext/one.ts"],
+    sessionFile: null,
+    cwd: dir,
+    // issue #34: a pi 0.84.1 has no --no-mcp, so the runner is given the
+    // subset its --help names instead of a hardcoded list.
+    isolationFlags: ["-ne", "-ns", "-np", "--no-themes", "-nc"],
+    env: { ...process.env, FAKE_PI_MB: "10", FAKE_PI_LOG: log },
+    windowSec: 2,
+    steadySec: 1,
+  });
+  const info = JSON.parse(fs.readFileSync(log, "utf8"));
+  assert.deepEqual(info.argv, [
+    "--mode",
+    "rpc",
+    "--no-session",
+    "-ne",
+    "-ns",
+    "-np",
+    "--no-themes",
+    "-nc",
+    "-e",
+    "/ext/one.ts",
+  ]);
+  assert.equal(info.argv.includes("--no-mcp"), false);
 });
 
 test("measureRun reports descendant processes separately and kills them too", async () => {
