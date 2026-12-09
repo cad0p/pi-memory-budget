@@ -1,0 +1,5 @@
+{
+  "name": "fx-esm-dep",
+  "private": true,
+  "type": "module"
+}

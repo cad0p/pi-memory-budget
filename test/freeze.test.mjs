@@ -1049,6 +1049,105 @@ test("C7: a .ts file evaluated twice through vm is one moduleEvals and one modul
   assert.equal(evals[0].api, "vm");
 });
 
+test("C7: one ESM file imported by seven importers is one evaluation and no re-evaluation", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const dir = path.join(import.meta.dirname, "esm-dep");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ type: "module" }));
+    const dep = path.join(dir, "index.js");
+    fs.writeFileSync(dep, "globalThis.__depEvals = (globalThis.__depEvals ?? 0) + 1; export const x = 1;");
+    // Seven importing edges, each one its own dynamic import of the same URL:
+    // the shape jiti gives a .js dependency in a "type": "module" package.
+    for (let i = 0; i < 7; i++) {
+      const file = path.join(import.meta.dirname, \`importer-\${i}.mjs\`);
+      fs.writeFileSync(file, \`export const n = (await import(\${JSON.stringify(dep)})).x;\`);
+      await import(file);
+    }
+    if (globalThis.__depEvals !== 1) throw new Error("the dep evaluated " + globalThis.__depEvals + " times");
+  `);
+  /** @param {any} e */
+  const isDep = (e) => String(e.path).endsWith("esm-dep/index.js");
+  const evals = events.filter((e) => e.kind === "moduleEvals" && isDep(e));
+  const re = events.filter((e) => e.kind === "moduleReEvals" && isDep(e));
+  // the module body ran once, so the request count must not leak into the count
+  assert.equal(evals.length, 1, JSON.stringify(events.filter(isDep)));
+  assert.equal(evals[0].api, "import");
+  assert.equal(evals[0].owner, "fx-probe");
+  assert.equal(re.length, 0, "an ESM URL never evaluates twice in one realm");
+  // the probe is alive: each importing edge is one evaluation of its own file
+  const importers = events.filter(
+    (e) => e.kind === "moduleEvals" && /importer-\d\.mjs$/.test(String(e.path)),
+  );
+  assert.equal(importers.length, 7, JSON.stringify(importers));
+});
+
+test("C7: an ESM import of a CJS file counts that one load once", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    const file = path.join(import.meta.dirname, "imported.cjs");
+    fs.writeFileSync(file, "globalThis.__cjsEvals = (globalThis.__cjsEvals ?? 0) + 1; module.exports = { n: globalThis.__cjsEvals };");
+    await import(file);
+    // node publishes this load on the import channel and again on the require
+    // channel: one module body ran, so it must be one event
+    if (globalThis.__cjsEvals !== 1) throw new Error("the module evaluated " + globalThis.__cjsEvals + " times");
+  `);
+  /** @param {any} e */
+  const isFile = (e) => String(e.path).endsWith("imported.cjs");
+  const evals = events.filter((e) => e.kind === "moduleEvals" && isFile(e));
+  const re = events.filter((e) => e.kind === "moduleReEvals" && isFile(e));
+  assert.equal(evals.length, 1, JSON.stringify(events.filter(isFile)));
+  assert.equal(evals[0].api, "import");
+  assert.equal(re.length, 0, "one load is not a re-evaluation");
+});
+
+test("C7: a CJS file required twice from cache is one moduleEvals and no moduleReEvals", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    const file = path.join(import.meta.dirname, "twice.cjs");
+    fs.writeFileSync(file, "globalThis.__cjsEvals = (globalThis.__cjsEvals ?? 0) + 1; module.exports = { n: globalThis.__cjsEvals };");
+    require(file);
+    require(file);
+    if (globalThis.__cjsEvals !== 1) throw new Error("the module evaluated " + globalThis.__cjsEvals + " times");
+  `);
+  /** @param {any} e */
+  const isFile = (e) => String(e.path).endsWith("twice.cjs");
+  const evals = events.filter((e) => e.kind === "moduleEvals" && isFile(e));
+  const re = events.filter((e) => e.kind === "moduleReEvals" && isFile(e));
+  // node publishes require:start for the cache hit too; the body did not run
+  assert.equal(evals.length, 1, JSON.stringify(events.filter(isFile)));
+  assert.equal(evals[0].api, "require");
+  assert.equal(re.length, 0, "a require.cache hit is not an evaluation");
+});
+
+test("C7: a CJS file re-required after its cache entry is deleted is a re-evaluation", async () => {
+  const { events } = await runProbe(`
+    import fs from "node:fs";
+    import path from "node:path";
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    const file = path.join(import.meta.dirname, "reload.cjs");
+    fs.writeFileSync(file, "globalThis.__cjsEvals = (globalThis.__cjsEvals ?? 0) + 1; module.exports = { n: globalThis.__cjsEvals };");
+    require(file);
+    delete require.cache[require.resolve(file)];
+    require(file);
+    if (globalThis.__cjsEvals !== 2) throw new Error("the module evaluated " + globalThis.__cjsEvals + " times");
+  `);
+  /** @param {any} e */
+  const isFile = (e) => String(e.path).endsWith("reload.cjs");
+  const evals = events.filter((e) => e.kind === "moduleEvals" && isFile(e));
+  const re = events.filter((e) => e.kind === "moduleReEvals" && isFile(e));
+  // a real re-evaluation must stay counted: that is the never-acceptable class
+  assert.equal(evals.length, 2, JSON.stringify(events.filter(isFile)));
+  assert.equal(re.length, 1, JSON.stringify(re));
+  assert.equal(re[0].api, "require");
+});
+
 test("C7: a plain .js import is counted through node's module channel", async () => {
   const { events } = await runProbe(`
     import fs from "node:fs";
