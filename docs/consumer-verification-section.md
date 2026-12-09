@@ -38,7 +38,7 @@ A pi extension must not block the main thread. `pi-memory-budget freeze` counts 
 | `syncSpawn` | `spawnSync`/`execSync`/`execFileSync` on the main thread |
 | `asyncSpawn` | async subprocesses started |
 | `bigSyncFs` | synchronous fs reads/writes at or above 256 KiB |
-| `syncNonRegularRead` | a synchronous `readFileSync`/`readSync`/`openSync` (read mode) whose target is a character device, FIFO or socket, classified before the call; `/dev/null` is exempt |
+| `syncNonRegularRead` | a synchronous `readFileSync`/`readSync`/`openSync` (read mode) whose target is a character device, FIFO or socket, classified before the call; `/dev/null` and a non-blocking open (`O_NONBLOCK`, the safe read-regular-file pattern) are exempt |
 
 - `startup` is everything up to the first RPC reply (module load, factories, `session_start`, `resources_discover`); anything after it is `idle` and reported separately. A count is attributed to the extension whose `-e` path (or a dependency under its `node_modules`) is on the stack; `pi-core`, `node` and `unknown` events are reported and never charged to an extension.
 - The event loop is sampled too: a gap of 20 ms up to just under 75 ms is advisory, and a gap at or over 75 ms is a qualified block only when the main thread's own CPU covered at least half of it or a counted sync call spans at least half of it (a call that merely ran near the gap is not blamed for it). The 75 ms gate comes from perception research: under 20 ms is imperceptible, about 80 ms is where detection starts, 160 ms is reliably noticed. The block count is printed with that threshold. `syncSpawn` and `syncNonRegularRead` gate unconditionally at a default of 0; a block count needs a run whose own validity signals say the host was quiet.

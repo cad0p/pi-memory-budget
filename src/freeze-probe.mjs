@@ -658,15 +658,32 @@ function run() {
   }
 
   /**
-   * Whether open flags ask for read access. Node's default is "r"; a numeric
-   * flag is a read unless O_WRONLY is set (O_RDONLY is 0, O_RDWR is 2, and the
-   * access mode is the low two bits).
+   * Whether an open asks for a read that can block. Node's default is "r"; a
+   * numeric flag is a read unless O_WRONLY is set (O_RDONLY is 0, O_RDWR is 2,
+   * and the access mode is the low two bits).
+   *
+   * O_NONBLOCK is exempt, because it is the fix for this class, not an
+   * instance of it: pi-steering's readRegularFile opens
+   * `O_RDONLY|O_NONBLOCK|O_NOCTTY` and then `fstatSync(fd).isFile()`, so on a
+   * FIFO with no writer, a terminal or a socket the open returns at once and
+   * nothing is read. String flags cannot express O_NONBLOCK, so the exemption
+   * is numeric-only.
+   *
+   * A read that still goes through is counted by the readSync/readFileSync(fd)
+   * wrappers below, whatever the fd was opened with. On an O_NONBLOCK fd that
+   * read returns EAGAIN instead of blocking; the counter records the shape of
+   * the call (a sync read of a non-regular file on the main thread), not a
+   * guess about which kernel answer it would have got.
    * @param {unknown} flags
    * @returns {boolean}
    */
-  function opensForRead(flags) {
+  function opensForBlockingRead(flags) {
     if (flags === undefined || flags === null) return true;
-    if (typeof flags === "number") return (flags & fs.constants.O_WRONLY) === 0;
+    if (typeof flags === "number")
+      return (
+        (flags & fs.constants.O_WRONLY) === 0 &&
+        (flags & fs.constants.O_NONBLOCK) === 0
+      );
     if (typeof flags !== "string" || flags === "") return true;
     return flags.includes("r") || flags.includes("+");
   }
@@ -747,7 +764,7 @@ function run() {
     "openSync",
     () => 0,
     (a) => {
-      if (opensForRead(a[1]))
+      if (opensForBlockingRead(a[1]))
         countNonRegularRead("openSync", a[0], statTarget(a[0]));
     },
   );

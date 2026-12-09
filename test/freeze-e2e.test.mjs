@@ -402,8 +402,15 @@ test(
     // The fixture writes what it read: a count of 0 is a measurement only if
     // both reads ran, and a silently failing read must not look like a clean one.
     const marker = path.join(dir, "clean-read.txt");
+    // A FIFO with no writer: the plain-read fixture would hang on it, but the
+    // safe pattern (`O_RDONLY|O_NONBLOCK|O_NOCTTY`, fstat, close, no read)
+    // returns at once and must stay at 0.
+    const fifo = path.join(dir, "clean.pipe");
+    const mk = spawnSync("mkfifo", [fifo]);
+    assert.equal(mk.status, 0, String(mk.stderr));
     const r = runFreeze(["--extension", fx("ext-clean.js")], {
       PMB_E2E_CLEAN_MARKER: marker,
+      PMB_E2E_CLEAN_FIFO: fifo,
     });
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
     assert.ok(fs.existsSync(marker), `the clean fixture never read${r.md}`);

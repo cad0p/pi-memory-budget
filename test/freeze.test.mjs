@@ -850,6 +850,36 @@ await second;
   }
 });
 
+test("probe: the safe non-blocking open of a writer-less FIFO is not counted", async () => {
+  // pi-steering's readRegularFile: O_RDONLY|O_NONBLOCK|O_NOCTTY, fstat, close,
+  // no read. On a FIFO with no writer a plain "r" open blocks forever; this one
+  // returns at once and reads nothing, so it is the fix for the class and must
+  // not be charged as an instance of it.
+  const { events } = await runProbe(`
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pmb-probe-safe-"));
+const fifo = path.join(dir, "pipe");
+const mk = spawn("mkfifo", [fifo]);
+await new Promise((r) => mk.on("exit", r));
+const fd = fs.openSync(
+  fifo,
+  fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY,
+);
+const st = fs.fstatSync(fd);
+fs.closeSync(fd);
+if (!st.isFIFO()) throw new Error("fstat " + JSON.stringify(st));
+`);
+  const reads = events.filter((e) => e.kind === "syncNonRegularRead");
+  assert.equal(reads.length, 0, JSON.stringify(events));
+  // A blocking read of a non-regular fd is still the class, even when the fd
+  // was opened non-blocking: the counter records the call, not the kernel's
+  // eventual answer. Proven by the FIFO read test above, which counts a
+  // readSync on an fd opened with "r".
+});
+
 test("probe: a char device and a unix socket are counted, a regular file and /dev/null are not", async () => {
   const { events } = await runProbe(`
 import fs from "node:fs";
