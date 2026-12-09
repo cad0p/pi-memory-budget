@@ -8,7 +8,11 @@ export default function (pi) {
   pi.on("session_start", async () => {
     const started = Date.now();
     if (started < 0) throw new Error("unreachable");
-    fs.readFileSync(new URL("./package.json", import.meta.url));
-    fs.readFileSync("/dev/null");
+    const regular = fs.readFileSync(new URL("./package.json", import.meta.url));
+    const nul = fs.readFileSync("/dev/null");
+    // The e2e suite asks for this proof: a count of 0 is a measurement only
+    // when the reads actually ran, so a silently failing read must not pass.
+    const marker = process.env.PMB_E2E_CLEAN_MARKER;
+    if (marker) fs.writeFileSync(marker, `${regular.length}:${nul.length}`);
   });
 }

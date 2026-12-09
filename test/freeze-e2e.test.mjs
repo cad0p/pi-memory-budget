@@ -399,8 +399,20 @@ test(
   "a fixture with no offending work counts nothing",
   { skip, timeout: 600000 },
   () => {
-    const r = runFreeze(["--extension", fx("ext-clean.js")]);
+    // The fixture writes what it read: a count of 0 is a measurement only if
+    // both reads ran, and a silently failing read must not look like a clean one.
+    const marker = path.join(dir, "clean-read.txt");
+    const r = runFreeze(["--extension", fx("ext-clean.js")], {
+      PMB_E2E_CLEAN_MARKER: marker,
+    });
     assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    assert.ok(fs.existsSync(marker), `the clean fixture never read${r.md}`);
+    const [regularBytes, nulBytes] = fs
+      .readFileSync(marker, "utf8")
+      .split(":")
+      .map(Number);
+    assert.ok(regularBytes > 0, "the regular file was read");
+    assert.equal(nulBytes, 0, "/dev/null was read");
     // The fixture reads a regular file and /dev/null: exactly the reads that
     // must not count, so "0" here is a measurement, not an absence of reads.
     const counts = ownerCounts(r.json, "fx-freeze");

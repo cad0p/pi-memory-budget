@@ -245,7 +245,7 @@ That contrast is why the vanilla signal reads a spread rather than an absolute m
 
 The table is reproducible: `.github/workflows/freeze-validity.yml` (manual dispatch) runs the freeze command repeatedly and prints exactly these rows with `tools/validity-table.mjs`. `freeze.validity` overrides any threshold where a host is known to be noisier or quieter; a missing seam stays unavailable whatever the number.
 
-With a `freeze` section the report header is `## Freeze check: PASS|FAIL|INCONCLUSIVE` and a **Gate** table follows: one row per owner/scenario/counter with measured, expected and verdict, then the evidence tables, so a FAIL points at the call site that produced the count.
+With a `freeze` section the report header is `## Freeze check: PASS|FAIL|INCONCLUSIVE` and a **Gate** table follows: one row per owner/scenario/counter with measured, expected and verdict, then the evidence tables, so a FAIL points at the call site that produced the count and, for a sync fs event, at the path it read.
 
 ```bash
 pnpm exec pi-memory-budget freeze --extension <path> --config budget.json --record

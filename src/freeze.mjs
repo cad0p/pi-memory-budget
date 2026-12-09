@@ -62,6 +62,9 @@ const MAX_BLOCK_ITEMS = 50;
  * @property {number} maxMs
  * @property {number} totalMs
  * @property {number} maxKb
+ * @property {string | null} path first path the counter carried here (the
+ *   offending file for bigSyncFs and syncNonRegularRead)
+ * @property {string | null} target a non-regular read's target type
  * @typedef {object} BlockItem
  * @property {number} ms
  * @property {number | null} cpuMs
@@ -312,6 +315,10 @@ export function summarizeFreeze(events, opts = {}) {
         maxMs: 0,
         totalMs: 0,
         maxKb: 0,
+        // The first one is the evidence a reviewer needs; the count still
+        // covers every event at this site, so a later path cannot hide one.
+        path: e.path ?? null,
+        target: e.target ?? null,
       };
       sites.set(key, site);
     }
@@ -596,6 +603,8 @@ function medianCallSites(runs) {
         prev.site.maxMs = Math.max(prev.site.maxMs, s.maxMs);
         prev.site.totalMs = Math.max(prev.site.totalMs, s.totalMs);
         prev.site.maxKb = Math.max(prev.site.maxKb, s.maxKb);
+        prev.site.path ??= s.path ?? null;
+        prev.site.target ??= s.target ?? null;
       } else {
         out.set(key, { site: { ...s }, counts: [s.count] });
       }

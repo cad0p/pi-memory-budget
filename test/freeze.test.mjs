@@ -604,6 +604,11 @@ test("a non-regular read is counted in its phase, owner and call site, and carri
   const sites = s.callSites.filter((x) => x.kind === "syncNonRegularRead");
   assert.equal(sites.length, 2);
   assert.ok(sites.every((x) => x.owner === "fx"));
+  // the offending path and type survive the aggregation: the evidence table
+  // must name what was read, not only where the call is
+  const startupSite = sites.find((x) => x.phase === "startup");
+  assert.equal(startupSite?.path, "/dev/stdin");
+  assert.equal(startupSite?.target, "char-device");
   // the counter is not a block-spanning class: the never-acceptable count is
   // the evidence, and a gap it covers stays a block whose rule is unchanged
   assert.equal(s.blocks.byPhase.startup.qualifiedSpanning, 0);

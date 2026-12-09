@@ -327,12 +327,12 @@ export function renderFreezeMarkdown(input) {
     }
     if (sites.length) {
       out.push(
-        "| Owner | Counter | Phase | Call site | Count | Max ms | Total ms | Max KiB |",
-        "|---|---|---|---|---:|---:|---:|---:|",
+        "| Owner | Counter | Phase | Call site | Count | Max ms | Total ms | Max KiB | Path |",
+        "|---|---|---|---|---:|---:|---:|---:|---|",
       );
       for (const x of sites.slice(0, 20)) {
         out.push(
-          `| ${ownerCell(x.owner)} | ${x.kind} | ${x.phase} | \`${x.callSite ?? "n/a"}\` | ${x.count} | ${fmt(x.maxMs, 2)} | ${fmt(x.totalMs, 1)} | ${x.kind === "bigSyncFs" ? fmt(x.maxKb) : ""} |`,
+          `| ${ownerCell(x.owner)} | ${x.kind} | ${x.phase} | \`${x.callSite ?? "n/a"}\` | ${x.count} | ${fmt(x.maxMs, 2)} | ${fmt(x.totalMs, 1)} | ${x.kind === "bigSyncFs" ? fmt(x.maxKb) : ""} | ${x.path ? `\`${x.path}\`` : ""} |`,
         );
       }
       out.push("");
