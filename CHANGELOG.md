@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - Answer freeze turns with a scripted provider and drive a child (closes #23) ([#28](https://github.com/cad0p/pi-memory-budget/pull/28))
 - Profile a phase so a block with no call site is attributable (closes #24) ([#29](https://github.com/cad0p/pi-memory-budget/pull/29))
 - Count synchronous reads of non-regular files (closes #31) ([#33](https://github.com/cad0p/pi-memory-budget/pull/33))
+- Warm the graph with discarded candidate runs before the measured ones (closes #35) ([#37](https://github.com/cad0p/pi-memory-budget/pull/37))
 
 ### 🐛 Bug Fixes
 
