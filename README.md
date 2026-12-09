@@ -94,6 +94,7 @@ pi is resolved from `--pi <cmd>`, then `node_modules/.bin/pi` of `--cwd`, then `
 | `--candidate-pi <cmd>` | pi command for the candidate configuration (default: `--pi` resolution) |
 | `--no-gc` | do not start pi with `--expose-gc` and the GC harness (comparison runs, non-node pi) |
 | `--report <md>`, `--json <json>` | outputs |
+| `--warmup <n>` | discarded candidate runs per case before the measured ones, same pi/args/env/cwd/setup/fixture, never counted (default 0: steady RSS is measured after a forced-GC settle, so a first load's work is not what it reports) |
 | `--fixtures-dir <dir>` | fixture cache |
 
 The isolation flags (`-ne -ns -np --no-themes --no-mcp -nc`) are the subset of those the pi CLI advertises in `pi --help`, probed once per pi command and the same for every configuration; see *How it measures* for the intersection rule when the two sides are different builds.
@@ -126,7 +127,7 @@ The omitted side falls back to the normal `--pi` resolution. *Vanilla* is the ba
 }
 ```
 
-- Relative paths resolve against the config file; CLI options override the file. Config keys also cover `shape`, `baselinePi` and `candidatePi` with the same meaning as the CLI options.
+- Relative paths resolve against the config file; CLI options override the file. Config keys also cover `shape`, `baselinePi` and `candidatePi` with the same meaning as the CLI options, plus `warmup` — the discarded candidate runs before the measured ones, which behaves like `runs`: one key for both subcommands, with a per-subcommand default (1 for `freeze`, 0 for the memory run).
 - `setup` (a command, or case name or `*` mapped to a command) runs with `sh -c` in `--cwd` before every pi process, with `PMB_CASE`, `PMB_CONFIG` (vanilla, candidate, baseline), `PMB_RUN` and `PMB_SESSION_FILE` in its environment.
 - A **waiver** marks a budget as justified. It needs a non-empty reason and is reported as `WAIVED (would FAIL): <reason>` with the measured value, never skipped silently. Raising a limit in `budgets` is the other option; a waiver keeps the original limit visible.
 
@@ -171,7 +172,7 @@ Scenarios: `fresh` (`--no-session`), `resume` (a copy of a generated session fix
 
 ```bash
 pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume,reload,shutdown,timer] [--runs <n>]
-  [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
+  [--warmup <n>] [--idle-ms <ms>] [--session-mb <n>] [--big-fs-kb <n>] [--sample-ms <ms>]
   [--seed <n>] [--shape <default|rewound|compacted>] [--pi <cmd>] [--pi-arg <arg>]
   [--env K=V] [--config <budget.json>] [--cwd <dir>] [--report <md>] [--json <json>] [--record]
   [--profile] [--profile-dir <dir>]
@@ -203,6 +204,12 @@ pnpm exec pi-memory-budget freeze --extension <path> [--scenarios fresh,resume,r
 - `pi-core`, `node` and `unknown` are printed for context and **never** charged to an extension.
 - **`--record`** writes the measured counts into `freeze.expect` (a read-modify-write of the file you passed, every other key untouched) so onboarding is one command and a reviewable diff. It refuses to record when the startup phase was never closed, and it will not record a never-acceptable class: declaring `syncSpawn: 1` (or a `syncNonRegularRead`) would switch the hard-zero default off with nobody deciding it, so those are printed for a human to declare or waive deliberately. A block count the run could not confirm is reported the same way, with the signal that stood in the way: the run measured no maximum, so nothing is written. A block a sync call of the extension spans is likewise reported and never written: it is deterministic evidence that the main thread was blocked, not a budget line.
 - **Exit codes**: 0 pass or waived, 1 FAIL, 2 usage/runtime error (a probe that did not load, a config that does not validate), 3 INCONCLUSIVE — a counter could not be measured (the startup phase was never closed, or the host could not confirm a block) and no verdict is invented from an upper bound. `--record` exits on what it could record, never on the run's verdict: the counters that are undeclared on a first run are exactly the ones it exists to write, so judging them would be circular. **1** means a human must act — it refused to record a measured never-acceptable count (a `syncSpawn`, a `syncNonRegularRead`, or a block the extension's own sync call spans); **3** means the host could not measure something (a block to confirm on a quiet machine) and it recorded the rest; **0** means everything it set out to record it recorded. Every skip is printed with its reason.
+
+**Warm-up.** `--warmup <n>` (default **1**) runs n discarded runs of the candidate before the measured runs of each scenario — same pi, arguments, environment, cwd, `freezeSetup` hook and fixture copy — and throws the results away. It exists because the first-ever load of a graph pays jiti's cold transpile once per cache directory (measured on pi-steering's graph: 1902 ms startup cold against 1022 ms warm). Counts do not care, but the two signals derived from wall time do (the block counts and the probe's calibration ratio), so on a fresh CI runner the first run of a job is the one most likely to show a startup block and a calibration ratio the host did not cause — and it is the run whose block count a consumer is asked to declare or waive. It warms the candidate only: vanilla loads no extension graph, so a warm-up for it would spend a run to warm nothing the delta can see. `--warmup 0` turns it off. A warm-up is never counted and never gated, and it is recorded in `meta.warmup` (count, per-run duration, exit status, first reply) so a reader can see the numbers were taken after it.
+
+One caveat, stated rather than implied: the freeze runner forces `JITI_FS_CACHE=false`, and with jiti's file cache off there is no transpiled artifact to persist — every run transpiles, warm or cold — so a warm-up cannot pre-warm that cache. What it still warms is everything else a first load pays: the extension's sources in the OS page cache, and any per-machine state the extension itself writes on its first run. A consumer who passes `--env JITI_FS_CACHE=1` (pi-steering does; since issue #32 part 2 it no longer buys honest module counts, only the transpile cache in play) puts that cache in play, and then the warm-up does remove that cost from the measured runs. `meta.warmup.jitiFsCache` records which of the two situations a report was produced in.
+
+A warm-up that ends before its idle tail, or whose probe never loads, is a **hard error** with its exit code and stderr (exit code 2), never a silent skip: a warm-up nobody checks could stop warming anything, and the numbers would quietly go back to being one-off-inflated.
 
 ### Valid runs and the block gate
 

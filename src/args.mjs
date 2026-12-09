@@ -19,6 +19,9 @@ run options:
   --cwd <dir>                  working directory of pi (default: current directory)
   --env K=V                    extra environment variable for every pi process (repeatable)
   --runs <n>                   runs per configuration and case, median is used (default 3)
+  --warmup <n>                 discarded runs of the candidate before the measured ones,
+                               same pi/args/env/cwd/fixtures, never counted or gated
+                               (default 0: steady RSS is measured after a forced-GC settle)
   --window <s>                 measurement window per run in seconds (default 30)
   --steady-seconds <s>         settled-window length for steady RSS (default 10)
   --settle-max <s>             cap on the quiescence wait; "not settled" past it (default 120)
@@ -57,6 +60,11 @@ freeze options (a "freeze" section in --config turns the counts into a gate):
   --scenarios <list>           comma-separated subset of fresh,resume (default both)
   --runs <n>                   runs per configuration (default 2: a block no sync call
                                spans must be seen in freeze.repeat valid runs to fail a build)
+  --warmup <n>                 discarded candidate runs before the measured ones, same
+                               pi/args/env/cwd/fixtures, never counted or gated (default 1:
+                               the first load of a graph pays jiti's cold transpile once per
+                               cache dir, which inflates the timing-derived signals —
+                               qualified blocks and the probe's calibration ratio)
   --idle-ms <ms>               idle tail after the first RPC reply (default 2000)
   --session-mb <n>             size of the resumed session fixture in MiB (default 200)
   --big-fs-kb <n>              synchronous fs size threshold in KiB (default 256)
@@ -95,6 +103,9 @@ the RPC reply). Without that section the run is report-only and exits 0.
  * @property {string | undefined} cwd
  * @property {string[]} env
  * @property {number | undefined} runs
+ * @property {number | undefined} warmup discarded candidate runs before the measured
+ *   ones (default 0 here: a warm-up costs a whole window, and steady RSS is measured
+ *   after a forced-GC settle)
  * @property {number | undefined} window
  * @property {number | undefined} steadySeconds
  * @property {number | undefined} settleMax
@@ -143,6 +154,10 @@ export class UsageError extends Error {}
  * @property {string | undefined} cwd
  * @property {string[]} env
  * @property {number | undefined} runs
+ * @property {number | undefined} warmup discarded candidate runs per scenario before
+ *   the measured ones (default 1: a fresh checkout's first load pays jiti's cold
+ *   transpile, which inflates the timing-derived block and calibration signals once
+ *   per machine, not once per session)
  * @property {number | undefined} sessionMb
  * @property {number | undefined} seed
  * @property {import("./fixture.mjs").FixtureShape | undefined} shape
@@ -182,6 +197,7 @@ export function parseFreezeArgs(argv) {
         env: { type: "string", multiple: true },
         scenarios: { type: "string" },
         runs: { type: "string" },
+        warmup: { type: "string" },
         "idle-ms": { type: "string" },
         "session-mb": { type: "string" },
         "big-fs-kb": { type: "string" },
@@ -237,6 +253,7 @@ export function parseFreezeArgs(argv) {
     cwd: v.cwd,
     env: v.env ?? [],
     runs: num(v.runs, "runs", { min: 1, integer: true }),
+    warmup: num(v.warmup, "warmup", { min: 0, integer: true }),
     sessionMb: num(v["session-mb"], "session-mb", { min: 1 }),
     seed: num(v.seed, "seed", { integer: true }),
     shape: /** @type {import("./fixture.mjs").FixtureShape | undefined} */ (
@@ -279,6 +296,7 @@ export function parseRunArgs(argv) {
         cwd: { type: "string" },
         env: { type: "string", multiple: true },
         runs: { type: "string" },
+        warmup: { type: "string" },
         window: { type: "string" },
         "steady-seconds": { type: "string" },
         "settle-max": { type: "string" },
@@ -337,6 +355,7 @@ export function parseRunArgs(argv) {
     cwd: v.cwd,
     env: v.env ?? [],
     runs: num(v.runs, "runs", { min: 1, integer: true }),
+    warmup: num(v.warmup, "warmup", { min: 0, integer: true }),
     window: num(v.window, "window", { min: 1 }),
     steadySeconds: num(v["steady-seconds"], "steady-seconds", { min: 1 }),
     settleMax: num(v["settle-max"], "settle-max", { min: 1 }),

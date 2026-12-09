@@ -34,6 +34,8 @@ import { runSetup } from "./setup.mjs";
  *   scenario, and a resume-only hook is expressible
  * @property {import("./freeze-scenarios.mjs").FreezeScenario[]} scenarios
  * @property {number} runs
+ * @property {number} [warmup] discarded candidate runs before the measured ones of
+ *   every scenario (default 1 from the CLI; see `--warmup`)
  * @property {number} sessionMb
  * @property {number} seed
  * @property {import("./fixture.mjs").FixtureShape} shape
@@ -52,6 +54,21 @@ import { runSetup } from "./setup.mjs";
  * @property {boolean} [profile] write a V8 CPU profile of the startup phase
  * @property {string} [profileDir] copy each profile here before the work dir
  *   (and with it the raw profile) is removed
+ */
+
+/**
+ * One discarded warm-up run, kept for the report: what ran, how long it took and
+ * how it ended. Never counted, never gated.
+ * @typedef {object} WarmupRun
+ * @property {string} scenario
+ * @property {"candidate"} config the configuration warmed (the candidate: vanilla
+ *   loads no extension graph)
+ * @property {number} run 1-based index within the scenario
+ * @property {number} durationMs wall time of the discarded run
+ * @property {number | null} exitCode pi's exit code, null while it stayed up
+ * @property {string | null} exitSignal
+ * @property {number | null} readyMs first RPC reply, ms after spawn
+ * @property {boolean} exitedDuringMeasurement pi was gone before the idle tail ended
  */
 
 /**
@@ -151,75 +168,139 @@ export async function runFreeze(o, hooks = {}) {
   const profiles = [];
   /** @type {FreezeResult["validity"]} */
   const validity = {};
+  const warmup = Math.max(0, o.warmup ?? 0);
+  /** @type {WarmupRun[]} */
+  const warmups = [];
+
+  /**
+   * One pi process for one scenario and configuration: the session copy, the
+   * setup hook and the run itself. The measured runs and the warm-up go
+   * through the same function, so a warm-up cannot differ from the run it
+   * warms (same pi, arguments, environment, cwd and fixtures).
+   * @param {{ scenario: import("./freeze-scenarios.mjs").FreezeScenario, name: "candidate" | "vanilla", run: number, warmUp?: boolean }} a
+   * @returns {Promise<{ r: import("./freeze-runner.mjs").FreezeRun, sessionFile: string | null }>}
+   */
+  const measureOnce = async ({ scenario, name, run, warmUp = false }) => {
+    const tag = warmUp ? `warmup-${run}` : String(run);
+    const extensions = name === "candidate" ? o.extensions : [];
+    let sessionFile = null;
+    const src = sessions[scenario];
+    if (src) {
+      // The session copy and the probe's event file must never share a
+      // name: the runner clears the event file before it spawns pi.
+      sessionFile = path.join(
+        workDir,
+        `${scenario}-${name}-${tag}.session.jsonl`,
+      );
+      fs.copyFileSync(src, sessionFile, fs.constants.COPYFILE_FICLONE);
+    }
+    const setup = o.setup[scenario] ?? o.setup["*"];
+    const env = { ...process.env, ...o.env };
+    if (setup)
+      await runSetup(setup, o.cwd, {
+        ...env,
+        PMB_CASE: scenario,
+        PMB_CONFIG: name,
+        PMB_RUN: String(run),
+        PMB_SESSION_FILE: sessionFile ?? "",
+      });
+    const r = await measure({
+      pi,
+      extensions,
+      sessionFile,
+      cwd: o.cwd,
+      env,
+      outFile: path.join(workDir, `${scenario}-${name}-${tag}.events.jsonl`),
+      roots,
+      piRoots: piDirs,
+      c4Roots,
+      idleMs: o.idleMs,
+      bigFsKb: o.bigFsKb,
+      sampleMs: o.sampleMs,
+      extraArgs: o.piArgs,
+      isolationFlags: isolation.flags,
+      // A warm-up is discarded, so a profile of it would only overwrite the
+      // measured runs' files.
+      profile: warmUp ? false : o.profile,
+      scenario,
+      script:
+        scenario === "turn"
+          ? [{ text: "pmb-ok", sync: true }]
+          : scenario === "child"
+            ? [
+                {
+                  tool: "Agent",
+                  args: {
+                    prompt: "Reply with ok",
+                    description: "freeze child",
+                    subagent_type: "general-purpose",
+                  },
+                },
+                { text: "child-ok" },
+                { text: "parent-done" },
+              ]
+            : undefined,
+    });
+    return { r, sessionFile };
+  };
+
   try {
     for (const scenario of o.scenarios) {
       /** @type {Record<"candidate" | "vanilla", import("./freeze.mjs").FreezeSummary[]>} */
       const collected = { candidate: [], vanilla: [] };
+      // Warm-up (issue #35): discarded candidate runs before any measured run
+      // of this scenario. The candidate only: vanilla loads no extension
+      // graph, so the files it evaluates are pi's own bundle and this
+      // package's harness, none of them inside the measured roots — a warm-up
+      // for it would spend a run to warm nothing the delta can see. Never
+      // counted, never gated; a warm-up that crashes is a hard error, because
+      // one whose result nobody checked could silently stop warming anything.
+      for (let i = 1; i <= warmup; i++) {
+        log(
+          `warmup ${i}/${warmup} scenario=${scenario} config=candidate (discarded, not counted)`,
+        );
+        const started = Date.now();
+        let out;
+        try {
+          out = await measureOnce({
+            scenario,
+            name: "candidate",
+            run: i,
+            warmUp: true,
+          });
+        } catch (e) {
+          throw new Error(
+            `the warm-up run ${i}/${warmup} of ${scenario} failed: ${e instanceof Error ? e.message : String(e)}`,
+          );
+        }
+        const { r } = out;
+        if (out.sessionFile) fs.rmSync(out.sessionFile, { force: true });
+        const record = {
+          scenario,
+          config: /** @type {"candidate"} */ ("candidate"),
+          run: i,
+          durationMs: Date.now() - started,
+          exitCode: r.exitCode,
+          exitSignal: r.exitSignal,
+          readyMs: r.readyMs,
+          exitedDuringMeasurement: r.exitedDuringMeasurement,
+        };
+        if (r.exitedDuringMeasurement || !r.probed)
+          throw new Error(
+            `the warm-up run ${i}/${warmup} of ${scenario} did not measure a live pi (code ${String(r.exitCode)}, signal ${String(r.exitSignal)}${r.probed ? "" : ", the probe never loaded"}): a warm-up whose result is unchecked could silently stop warming anything. Fix the candidate before the gate can mean anything.
+${r.stderrTail}`,
+          );
+        warmups.push(record);
+        log(
+          `  warm-up: ${record.durationMs} ms, first reply ${r.readyMs === null ? "n/a" : `${r.readyMs.toFixed(0)} ms`}, exit ${String(r.exitCode)} (not counted)`,
+        );
+      }
       for (let run = 1; run <= o.runs; run++) {
         for (const name of /** @type {const} */ (["vanilla", "candidate"])) {
-          const extensions = name === "candidate" ? o.extensions : [];
-          let sessionFile = null;
-          const src = sessions[scenario];
-          if (src) {
-            // The session copy and the probe's event file must never share a
-            // name: the runner clears the event file before it spawns pi.
-            sessionFile = path.join(
-              workDir,
-              `${scenario}-${name}-${run}.session.jsonl`,
-            );
-            fs.copyFileSync(src, sessionFile, fs.constants.COPYFILE_FICLONE);
-          }
-          const setup = o.setup[scenario] ?? o.setup["*"];
-          const env = { ...process.env, ...o.env };
-          if (setup)
-            await runSetup(setup, o.cwd, {
-              ...env,
-              PMB_CASE: scenario,
-              PMB_CONFIG: name,
-              PMB_RUN: String(run),
-              PMB_SESSION_FILE: sessionFile ?? "",
-            });
           log(
             `run ${run}/${o.runs} scenario=${scenario} config=${name} (idle tail ${o.idleMs} ms)`,
           );
-          const r = await measure({
-            pi,
-            extensions,
-            sessionFile,
-            cwd: o.cwd,
-            env,
-            outFile: path.join(
-              workDir,
-              `${scenario}-${name}-${run}.events.jsonl`,
-            ),
-            roots,
-            piRoots: piDirs,
-            c4Roots,
-            idleMs: o.idleMs,
-            bigFsKb: o.bigFsKb,
-            sampleMs: o.sampleMs,
-            extraArgs: o.piArgs,
-            isolationFlags: isolation.flags,
-            profile: o.profile,
-            scenario,
-            script:
-              scenario === "turn"
-                ? [{ text: "pmb-ok", sync: true }]
-                : scenario === "child"
-                  ? [
-                      {
-                        tool: "Agent",
-                        args: {
-                          prompt: "Reply with ok",
-                          description: "freeze child",
-                          subagent_type: "general-purpose",
-                        },
-                      },
-                      { text: "child-ok" },
-                      { text: "parent-done" },
-                    ]
-                  : undefined,
-          });
+          const { r, sessionFile } = await measureOnce({ scenario, name, run });
           if (r.profileFile) {
             if (o.profileDir) {
               fs.mkdirSync(o.profileDir, { recursive: true });
@@ -306,6 +387,21 @@ export async function runFreeze(o, hooks = {}) {
     platform: `${measurePlatform()}-${process.arch}, node ${process.version}`,
     scenarios: o.scenarios,
     runs: o.runs,
+    // What the run did about the one-off: how many discarded runs, per
+    // scenario and configuration, how long each took and how it ended. A
+    // warm-up is part of the measurement's conditions, so a reader must be
+    // able to see it happened (issue #35).
+    warmup: {
+      count: warmup,
+      configs: warmup > 0 ? ["candidate"] : [],
+      // What a warm-up can actually warm. The freeze runner forces jiti's
+      // file cache off by default, and with no cache there is no transpiled
+      // artifact to persist: every run transpiles. `--env JITI_FS_CACHE=1`
+      // (what pi-steering passes) puts the transpile in play, and the warm-up
+      // then removes it from the measured run.
+      jitiFsCache: o.env.JITI_FS_CACHE ?? "false",
+      runs: warmups,
+    },
     idleMs: o.idleMs,
     bigFsKb: o.bigFsKb,
     sampleMs: o.sampleMs,

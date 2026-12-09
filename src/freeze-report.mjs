@@ -197,6 +197,18 @@ export function renderFreezeMarkdown(input) {
     `Counts are event counts, not timings, so they do not move with machine load. The probe is preloaded with \`NODE_OPTIONS=--import\` and armed by a one-shot token it deletes, so node processes pi spawns are never probed. \`startup\` ends at the first RPC \`get_state\` reply (pi answers only after sessions are bound); everything after it is \`idle\` and reported separately. The probe closes the phase itself; there is no runner-side fallback cut, because the runner measures from spawn and the probe from process start, and a cut across those two clocks silently charges idle work to startup. An event is attributed to the nearest \`package.json\` directory of the \`-e\` path it came from, its \`node_modules\` included; \`pi-core\`, \`node\` and \`unknown\` are reported and never charged to an extension. A dependency hoisted outside that directory (a pnpm store) cannot be traced to its user and lands in \`unknown\`: its call sites are listed, and the limitation is documented in the README.`,
     "",
   );
+  const warmup =
+    /** @type {{ count?: number, configs?: string[], jitiFsCache?: string, runs?: { durationMs: number, exitCode: number | null }[] } | undefined} */ (
+      meta.warmup
+    );
+  if (warmup?.count) {
+    const runs = warmup.runs ?? [];
+    const total = runs.reduce((a, r) => a + r.durationMs, 0) / 1000;
+    out.push(
+      `Warm-up: ${warmup.count} discarded ${(warmup.configs ?? []).join("/")} run(s) per scenario before the measured ones (${runs.length} run(s), ${total.toFixed(1)} s, exit ${[...new Set(runs.map((r) => String(r.exitCode)))].join(", ")}), never counted and never gated: the first load of a graph pays jiti's cold transpile once per cache dir, which moves the timing-derived signals (blocks, calibration) on a fresh machine and not what a session repeats. jiti's file cache is ${warmup.jitiFsCache === "false" ? "OFF in this run (the runner's default, so every run transpiles and the warm-up cannot pre-warm that cache)" : `ON (JITI_FS_CACHE=${warmup.jitiFsCache}), so the warm-up pays the transpile once and the measured runs read it`}.`,
+      "",
+    );
+  }
   const isolation =
     /** @type {{ skipped?: { flag: string, what: string }[], source?: string } | undefined} */ (
       meta.isolation

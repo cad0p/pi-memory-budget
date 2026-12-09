@@ -136,50 +136,112 @@ export async function runBudget(o, hooks = {}) {
   }
   fs.mkdirSync(o.fixturesDir, { recursive: true });
   const workDir = fs.mkdtempSync(path.join(o.fixturesDir, "work-"));
+  const warmup = Math.max(0, o.warmup ?? 0);
+  /** @type {{ case: string, config: "candidate", run: number, durationMs: number, steadyMb: number | null, exitT: number | null }[]} */
+  const warmups = [];
+
+  /**
+   * One pi process for one case and configuration: the session copy, the setup
+   * hook and the run itself. The measured runs and the warm-up share it, so a
+   * warm-up cannot differ from the run it warms.
+   * @param {{ c: string, name: string, config: { extensions: string[], pi: typeof referencePi }, run: number, warmUp?: boolean }} a
+   * @returns {Promise<{ r: import("./runner.mjs").RunResult, sessionFile: string | null }>}
+   */
+  const measureOnce = async ({ c, name, config, run, warmUp = false }) => {
+    const tag = warmUp ? `warmup-${run}` : String(run);
+    let sessionFile = null;
+    const src = sessions[c];
+    if (src) {
+      // pi may append to the session file: every run gets its own copy
+      sessionFile = path.join(workDir, `${c}-${name}-${tag}.jsonl`);
+      fs.copyFileSync(src.file, sessionFile, fs.constants.COPYFILE_FICLONE);
+    }
+    const env = { ...process.env, ...o.env };
+    const setup = o.setup[c] ?? o.setup["*"];
+    if (setup) {
+      await runSetup(setup, o.cwd, {
+        ...env,
+        PMB_CASE: c,
+        PMB_CONFIG: name,
+        PMB_RUN: String(run),
+        PMB_SESSION_FILE: sessionFile ?? "",
+      });
+    }
+    const r = await measure({
+      pi: config.pi,
+      extensions: config.extensions,
+      harnessExtensions: harness,
+      gc: o.gc,
+      sessionFile,
+      cwd: o.cwd,
+      env,
+      windowSec: o.window,
+      steadySec: Math.min(o.steadySeconds, o.window),
+      settleMaxSec: o.settleMax,
+      settleMinSec: o.settleMin,
+      releaseSec: o.budgets.spikeReleaseSeconds,
+      extraArgs: o.piArgs,
+      isolationFlags: isolation.flags,
+      metric,
+    });
+    return { r, sessionFile };
+  };
+
   try {
     // runs outermost, so a slow drift of the machine hits every configuration alike
     for (let run = 1; run <= o.runs; run++) {
       for (const c of o.cases) {
-        for (const [name, config] of Object.entries(configs)) {
-          let sessionFile = null;
-          const src = sessions[c];
-          if (src) {
-            // pi may append to the session file: every run gets its own copy
-            sessionFile = path.join(workDir, `${c}-${name}-${run}.jsonl`);
-            fs.copyFileSync(
-              src.file,
-              sessionFile,
-              fs.constants.COPYFILE_FICLONE,
+        // Warm-up (issue #35): discarded candidate runs before the measured
+        // runs of this case, same pi, arguments, environment, cwd, setup hook
+        // and fixture. The candidate only — vanilla loads no extension graph,
+        // so warming it would spend a window to warm nothing the delta sees.
+        // Never counted, never gated; a warm-up that fails is a hard error,
+        // because one whose result nobody checked could silently stop warming.
+        if (run === 1) {
+          for (let i = 1; i <= warmup; i++) {
+            log(
+              `warmup ${i}/${warmup} case=${c} config=candidate (discarded, not counted)`,
+            );
+            const started = Date.now();
+            let out;
+            try {
+              out = await measureOnce({
+                c,
+                name: "candidate",
+                config: configs.candidate,
+                run: i,
+                warmUp: true,
+              });
+            } catch (e) {
+              throw new Error(
+                `the warm-up run ${i}/${warmup} of ${c} failed: ${e instanceof Error ? e.message : String(e)}`,
+              );
+            }
+            if (out.sessionFile) fs.rmSync(out.sessionFile, { force: true });
+            if (out.r.exitT !== null)
+              throw new Error(
+                `the warm-up run ${i}/${warmup} of ${c} ended before its window did (exited after ${out.r.exitT.toFixed(1)}s): a warm-up whose result is unchecked could silently stop warming anything.\n${out.r.stderrTail}`,
+              );
+            warmups.push({
+              case: c,
+              config: "candidate",
+              run: i,
+              durationMs: Date.now() - started,
+              steadyMb: out.r.steadyMb,
+              exitT: out.r.exitT,
+            });
+            log(
+              `  warm-up: ${Date.now() - started} ms, steady ${out.r.steadyMb === null ? "not settled" : `${out.r.steadyMb.toFixed(1)} MB`} (not counted)`,
             );
           }
-          const env = { ...process.env, ...o.env };
-          const setup = o.setup[c] ?? o.setup["*"];
-          if (setup) {
-            await runSetup(setup, o.cwd, {
-              ...env,
-              PMB_CASE: c,
-              PMB_CONFIG: name,
-              PMB_RUN: String(run),
-              PMB_SESSION_FILE: sessionFile ?? "",
-            });
-          }
+        }
+        for (const [name, config] of Object.entries(configs)) {
           log(`run ${run}/${o.runs} case=${c} config=${name} (${o.window}s)`);
-          const r = await measure({
-            pi: config.pi,
-            extensions: config.extensions,
-            harnessExtensions: harness,
-            gc: o.gc,
-            sessionFile,
-            cwd: o.cwd,
-            env,
-            windowSec: o.window,
-            steadySec: Math.min(o.steadySeconds, o.window),
-            settleMaxSec: o.settleMax,
-            settleMinSec: o.settleMin,
-            releaseSec: o.budgets.spikeReleaseSeconds,
-            extraArgs: o.piArgs,
-            isolationFlags: isolation.flags,
-            metric,
+          const { r, sessionFile } = await measureOnce({
+            c,
+            name,
+            config,
+            run,
           });
           const anon =
             r.anonSteadyMb === null || r.anonSteadyMb === undefined
@@ -249,6 +311,15 @@ export async function runBudget(o, hooks = {}) {
     metric,
     reportOnly,
     runs: o.runs,
+    // The one-off the run wanted out of the way, recorded: how many discarded
+    // candidate runs per case, how long each took and how it ended. Optional
+    // here (default 0): a warm-up costs a whole window, and steady RSS is the
+    // number a session settles at, not the work of a first load.
+    warmup: {
+      count: warmup,
+      configs: warmup > 0 ? ["candidate"] : [],
+      runs: warmups,
+    },
     windowSec: o.window,
     steadySec: Math.min(o.steadySeconds, o.window),
     sessionMb: o.sessionMb,
