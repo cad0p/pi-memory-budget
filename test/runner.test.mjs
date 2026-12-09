@@ -125,8 +125,25 @@ test("measureRun samples RSS, pings, passes cwd/env/args and leaves no process b
   ]);
   assert.equal(fs.realpathSync(info.cwd), fs.realpathSync(dir));
   assert.equal(info.env, "probe");
-  assert.ok(r.settled, "fake pi is flat after allocation: settles");
-  assert.ok(r.steadyMb !== null && r.steadyMb > 60, `steady ${r.steadyMb}`);
+  // The message carries what a failure needs: the stand-in's own record of what
+  // it held, when the window closed, and every sample. A bare "steady 50.7"
+  // (ubuntu CI, 2026-12-09) cannot be told apart from "the buffer never
+  // arrived" or "the window closed before it did".
+  const diagnostic = `steady ${r.steadyMb} spike ${r.spikeMb} settled ${r.settled} windowEnd ${r.windowEndSec.toFixed(2)}s, the stand-in held ${info.held} bytes`;
+  assert.ok(
+    r.settled,
+    `fake pi is flat after allocation: settles (${diagnostic})`,
+  );
+  assert.ok(
+    r.steadyMb !== null && r.steadyMb > 60,
+    `${diagnostic}\nsamples [t, summed, dedup]: ${JSON.stringify(
+      r.samples.map((s) => [
+        Number(s.t.toFixed(2)),
+        Number(s.rss.toFixed(1)),
+        s.dedup === null ? null : Number(s.dedup.toFixed(1)),
+      ]),
+    )}`,
+  );
   assert.ok(
     r.spikeMb >= r.steadyMb &&
       r.steadyMb !== null &&
