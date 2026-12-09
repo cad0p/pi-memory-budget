@@ -2,6 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
+## [calver-released]
+
+<!-- USER-EDITABLE SECTION START -->
+<!-- Add your curated release notes here. -->
+<!-- USER-EDITABLE SECTION END -->
+
+### 🚀 Features
+
+- Count shared file pages once across the process tree on Linux, macOS report-only (closes #10) ([#11](https://github.com/cad0p/pi-memory-budget/pull/11))
+- Rewind- and compaction-heavy session cases, pi-vs-pi comparison (closes #12) ([#13](https://github.com/cad0p/pi-memory-budget/pull/13))
+- Count sync subprocesses, async subprocesses and large sync fs operations during startup (closes #14)
+- Gate the startup counts with a freeze budget section (closes #16)
+- Enforce the 75 ms block gate only on a run whose validity is measured (closes #18)
+- Count identical rewrites and long-lived timers (closes #20) ([#25](https://github.com/cad0p/pi-memory-budget/pull/25))
+- Count provider registrations, model snapshot rebuilds and module evaluations (closes #21) ([#26](https://github.com/cad0p/pi-memory-budget/pull/26))
+- Drive reload, shutdown and timer phases as freeze scenarios (closes #22) ([#27](https://github.com/cad0p/pi-memory-budget/pull/27))
+- Answer freeze turns with a scripted provider and drive a child (closes #23) ([#28](https://github.com/cad0p/pi-memory-budget/pull/28))
+- Profile a phase so a block with no call site is attributable (closes #24) ([#29](https://github.com/cad0p/pi-memory-budget/pull/29))
+- Count synchronous reads of non-regular files (closes #31) ([#33](https://github.com/cad0p/pi-memory-budget/pull/33))
+- Warm the graph with discarded candidate runs before the measured ones (closes #35) ([#37](https://github.com/cad0p/pi-memory-budget/pull/37))
+
+### 🐛 Bug Fixes
+
+- RSS breakdown per sample and a pinned malloc mmap threshold for the long cases (closes #7) ([#8](https://github.com/cad0p/pi-memory-budget/pull/8))
+- Count module evaluations, not import requests (closes #32) ([#38](https://github.com/cad0p/pi-memory-budget/pull/38))
+- Pass only the isolation flags pi advertises, and fail fast when pi dies (closes #34) ([#36](https://github.com/cad0p/pi-memory-budget/pull/36))
+
+### 📚 Documentation
+
+- The startup profile and what it attributes ([#30](https://github.com/cad0p/pi-memory-budget/pull/30))
+
+
 ## [0.1.0] - 2026-11-19
 
 <!-- USER-EDITABLE SECTION START -->
