@@ -142,6 +142,65 @@ test(
 );
 
 test(
+  "one ESM dependency imported from seven edges is one evaluation, whatever JITI_FS_CACHE says",
+  { skip, timeout: 900000 },
+  () => {
+    // jiti delegates a .js file in a "type": "module" package to a native
+    // import() once per importing edge, so the extension asks for the same
+    // module seven times and node evaluates it once. The old timing-window
+    // dedupe made the count depend on how fast the graph loaded, which is what
+    // made JITI_FS_CACHE look like it moved moduleEvals (issue #32 part 2).
+    const depSite = (/** @type {any} */ json) => {
+      const sites = json.scenarios.fresh.candidate.callSites;
+      return {
+        evals: sites.filter(
+          (/** @type {any} */ s) =>
+            s.kind === "moduleEvals" &&
+            String(s.path).endsWith("esm-dep/index.js"),
+        ),
+        reEvals: sites.filter(
+          (/** @type {any} */ s) =>
+            s.kind === "moduleReEvals" &&
+            String(s.path).endsWith("esm-dep/index.js"),
+        ),
+      };
+    };
+    for (const cache of [null, "1"]) {
+      const args = ["--extension", fx("ext-importers.ts")];
+      if (cache !== null) args.push("--env", `JITI_FS_CACHE=${cache}`);
+      const r = runFreeze(args);
+      assert.equal(r.status, 0, `JITI_FS_CACHE=${cache}: ${r.stderr}\n${r.md}`);
+      const counts = ownerCounts(r.json, "fx-freeze");
+      // the seven edges are a real evaluation each, so a probe that lost its
+      // seam could not reach this number
+      assert.ok(
+        counts.moduleEvals >= 8,
+        `JITI_FS_CACHE=${cache}: the edges and the dependency evaluated: ${JSON.stringify(counts)}`,
+      );
+      const { evals, reEvals } = depSite(r.json);
+      assert.equal(
+        evals.length,
+        1,
+        `JITI_FS_CACHE=${cache}: one file, one row: ${JSON.stringify(evals)}`,
+      );
+      assert.equal(evals[0].count, 1, JSON.stringify(evals[0]));
+      assert.equal(evals[0].owner, "fx-freeze");
+      assert.equal(evals[0].phase, "startup");
+      assert.equal(
+        reEvals.length,
+        0,
+        `JITI_FS_CACHE=${cache}: an ESM URL never evaluates twice: ${JSON.stringify(reEvals)}`,
+      );
+      assert.equal(
+        counts.moduleReEvals ?? 0,
+        0,
+        `JITI_FS_CACHE=${cache}: no re-evaluation at all: ${JSON.stringify(counts)}`,
+      );
+    }
+  },
+);
+
+test(
   "an identical rewrite and a long-lived interval are counted",
   { skip, timeout: 600000 },
   () => {
