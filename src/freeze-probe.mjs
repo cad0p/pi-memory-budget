@@ -17,7 +17,8 @@ import cp from "node:child_process";
 import diagnosticsChannel from "node:diagnostics_channel";
 import fs from "node:fs";
 import { Session } from "node:inspector";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { isMainThread } from "node:worker_threads";
 
@@ -457,6 +458,30 @@ function run() {
     });
 
   // --- C7: extension module evaluations ------------------------------------
+  //
+  // A counter of module *evaluations*, not of requests to load one. Three
+  // channels publish, and each means something different:
+  //
+  //  - vm.runInThisContext: jiti's transpiled .ts/ESM path. Every call runs the
+  //    file's code, so every call is an evaluation, and a later one is a
+  //    re-evaluation.
+  //  - tracing:module.import:start: node publishes it for every `import()`
+  //    call, *before* the ESM module-map lookup (node's loader.import), so a
+  //    call is not an evaluation. An ESM URL is evaluated at most once per
+  //    realm, so the first import of a resolved file is that one evaluation and
+  //    every later import is a module-map hit. jiti imports a .js dependency
+  //    once per importing edge without caching the edge: seven `import()` calls
+  //    for one file, one evaluation, no re-evaluation. There is no timing
+  //    window anywhere: identity decides.
+  //  - tracing:module.require:start: published for every `require()` call,
+  //    including `require.cache` hits, so only a resolved file that is not in
+  //    `require.cache` at the event is an evaluation. A deleted cache entry
+  //    required again is a real re-evaluation and is counted as one.
+  //
+  // Importing a CJS file publishes both channels (require(esm) only the require
+  // one). The require side then sees the file already in `require.cache`, and
+  // while that import is still in flight (`importInFlight`) its one load can
+  // never be counted twice, whatever order node publishes the two in.
 
   /**
    * One evaluation of a module inside an extension root. The first evaluation
@@ -511,38 +536,120 @@ function run() {
     };
   }
 
-  /** Files seen on a module channel recently: import and require both publish
-   * for the same load of a CJS file, and one evaluation must not count twice. */
-  const seenChannelLoads = new Map();
+  // The CJS module cache, which is also what require(esm) populates: the file a
+  // require(names) resolves to is the key node itself uses.
+  const requireCache = createRequire(import.meta.url).cache;
+  /** Files whose first (and so only) ESM evaluation has been seen. */
+  const importedFiles = new Set();
+  /** Files whose first import has not finished yet (see above). */
+  const importInFlight = new Set();
+  /** @type {Map<string, ReturnType<typeof createRequire>>} */
+  const requireByParent = new Map();
+  /** @param {string} parent @returns {ReturnType<typeof createRequire>} */
+  function requireFor(parent) {
+    let req = requireByParent.get(parent);
+    if (!req) {
+      req = createRequire(parent);
+      requireByParent.set(parent, req);
+    }
+    return req;
+  }
+
+  /**
+   * The file a module-channel message names, when it names one directly: an
+   * absolute path, a `file:` URL, or a relative specifier resolved against the
+   * publishing parent. A bare specifier is not resolved here — that would cost
+   * one resolution for every module the process loads, and the values jiti and
+   * node publish for an extension's own files are already resolved (a bare one
+   * is resolved on the require side only, and only for an extension's parent).
+   * @param {unknown} raw @param {unknown} parent
+   * @returns {string | null}
+   */
+  function channelFile(raw, parent) {
+    if (typeof raw !== "string" || raw === "") return null;
+    try {
+      if (raw.startsWith("file://")) return fileURLToPath(new URL(raw));
+      if (raw.startsWith("/")) return raw;
+      if (raw.startsWith("./") || raw.startsWith("../")) {
+        if (typeof parent !== "string" || !parent.startsWith("file://"))
+          return null;
+        return fileURLToPath(new URL(raw, parent));
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  /**
+   * The file a `require(id)` resolves to, or null when it is not a file (a
+   * builtin) or cannot be resolved without node's own resolution. A relative
+   * id is resolved against the requiring file; a bare one only when the
+   * requiring file is inside an extension root, because a package it names can
+   * only be that extension's file then.
+   * @param {unknown} id @param {unknown} parentFilename
+   * @returns {string | null}
+   */
+  function requireFile(id, parentFilename) {
+    if (typeof id !== "string" || id === "" || id.startsWith("node:"))
+      return null;
+    if (id.startsWith("/")) return id;
+    if (typeof parentFilename !== "string" || !parentFilename.startsWith("/"))
+      return null;
+    const relative = id.startsWith("./") || id.startsWith("../");
+    if (!relative && !matchRoot(parentFilename, extRoots)) return null;
+    try {
+      return requireFor(parentFilename).resolve(id);
+    } catch {
+      return null;
+    }
+  }
+
+  diagnosticsChannel
+    .channel("tracing:module.import:start")
+    .subscribe((/** @type {any} */ msg) => {
+      try {
+        const file = channelFile(msg?.url, msg?.parentURL);
+        if (file === null || !matchRoot(file, extRoots)) return;
+        if (importedFiles.has(file)) return;
+        importedFiles.add(file);
+        // Already evaluated as CJS: the import is a cache hit and runs nothing.
+        if (file in requireCache) return;
+        importInFlight.add(file);
+        countModuleEval(file, "import");
+      } catch {
+        // best effort
+      }
+    });
+
+  // The import's own end (or failure) closes the window in which a require
+  // event for the same file is the CJS body of this import.
   for (const channel of [
-    "tracing:module.import:start",
-    "tracing:module.require:start",
+    "tracing:module.import:end",
+    "tracing:module.import:error",
   ]) {
     diagnosticsChannel.channel(channel).subscribe((/** @type {any} */ msg) => {
       try {
-        const raw = msg?.url ?? msg?.id ?? "";
-        let file = String(raw);
-        if (file.startsWith("file://")) {
-          try {
-            file = decodeURIComponent(file.slice(7));
-          } catch {
-            return;
-          }
-        }
-        if (!file.startsWith("/")) return;
-        const at = now();
-        const last = seenChannelLoads.get(file);
-        if (last !== undefined && at - last < 50) return;
-        seenChannelLoads.set(file, at);
-        countModuleEval(
-          file,
-          channel.includes("import") ? "import" : "require",
-        );
+        const file = channelFile(msg?.url, msg?.parentURL);
+        if (file !== null) importInFlight.delete(file);
       } catch {
         // best effort
       }
     });
   }
+
+  diagnosticsChannel
+    .channel("tracing:module.require:start")
+    .subscribe((/** @type {any} */ msg) => {
+      try {
+        const file = requireFile(msg?.id, msg?.parentFilename);
+        if (file === null || !matchRoot(file, extRoots)) return;
+        if (file in requireCache || importInFlight.has(file)) return;
+        countModuleEval(file, "require");
+      } catch {
+        // best effort
+      }
+    });
 
   // --- C3: large synchronous fs operations ---------------------------------
 

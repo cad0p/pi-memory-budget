@@ -160,8 +160,12 @@ export async function measureFreeze(spec) {
   const profileFile = spec.profile ? `${spec.outFile}.cpuprofile` : null;
   const env = {
     ...PI_QUIET_ENV,
-    // Transpile cost is cache-state dependent; counts are not, but a uniform
-    // cost keeps the advisory timings comparable between runs.
+    // The deterministic transpile path: the same work in every run keeps the
+    // advisory timings comparable. It no longer changes how the module counters
+    // read a dependency — they count evaluations, not transpile passes or
+    // import requests (issue #32 part 2) — only whether jiti evaluates its own
+    // transpiler, one more module body (babel.cjs) inside the extension's root
+    // and charged to it when the cache is off.
     JITI_FS_CACHE: "false",
     ...(script ? { PMB_HARNESS_SCRIPT: JSON.stringify(script) } : {}),
     ...spec.env,
