@@ -199,7 +199,7 @@ export function renderFreezeMarkdown(input) {
   );
   out.push(
     evaluation
-      ? `The gate reads the scenario's own phase, candidate minus vanilla, per owner: \`syncSpawn\` is never acceptable unless an extension declares a maximum for it in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and a count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate. \`qualifiedBlocks\` is judged only on runs whose own validity signals say the host was quiet (see *Validity* below), and a block no counted sync call spans must be seen in ${String(meta.repeat ?? 2)} valid runs before it can fail a build: a run that cannot decide returns INCONCLUSIVE, never a PASS from noise and never a FAIL from a loaded machine.`
+      ? `The gate reads the scenario's own phase, candidate minus vanilla, per owner: \`syncSpawn\` and \`syncNonRegularRead\` are never acceptable unless an extension declares a maximum for them in \`freeze.expect\` (or waives the result with a reason), any other counter that is non-zero and undeclared FAILs with "declare the expected count", and a count below its maximum PASSes with a ratchet note. \`pi-core\`, \`node\` and \`unknown\` are never charged to an extension. Blocks of 20 ms up to just under ${blockGateMs} ms are advisory and never gate. \`qualifiedBlocks\` is judged only on runs whose own validity signals say the host was quiet (see *Validity* below), and a block no counted sync call spans must be seen in ${String(meta.repeat ?? 2)} valid runs before it can fail a build: a run that cannot decide returns INCONCLUSIVE, never a PASS from noise and never a FAIL from a loaded machine.`
       : `Report-only: this config has no \`freeze\` section, so nothing is gated and the exit code is 0 once the run measured everything. Add a \`freeze\` section (see the README) to turn these counts into a gate: \`syncSpawn\` = 0 in startup, no qualified block at or over ${blockGateMs} ms, and every other counter declared in \`freeze.expect\`.`,
     "",
   );
@@ -321,18 +321,18 @@ export function renderFreezeMarkdown(input) {
     );
     if (!owned.length) {
       out.push(
-        "No sync subprocess, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted for the extension under test in this scenario (pi's own and node's events are listed below for context).",
+        "No sync subprocess, synchronous non-regular fs read, async subprocess, large sync fs operation, identical rewrite, long-lived timer or pi-internal event was counted for the extension under test in this scenario (pi's own and node's events are listed below for context).",
         "",
       );
     }
     if (sites.length) {
       out.push(
-        "| Owner | Counter | Phase | Call site | Count | Max ms | Total ms | Max KiB |",
-        "|---|---|---|---|---:|---:|---:|---:|",
+        "| Owner | Counter | Phase | Call site | Count | Max ms | Total ms | Max KiB | Path |",
+        "|---|---|---|---|---:|---:|---:|---:|---|",
       );
       for (const x of sites.slice(0, 20)) {
         out.push(
-          `| ${ownerCell(x.owner)} | ${x.kind} | ${x.phase} | \`${x.callSite ?? "n/a"}\` | ${x.count} | ${fmt(x.maxMs, 2)} | ${fmt(x.totalMs, 1)} | ${x.kind === "bigSyncFs" ? fmt(x.maxKb) : ""} |`,
+          `| ${ownerCell(x.owner)} | ${x.kind} | ${x.phase} | \`${x.callSite ?? "n/a"}\` | ${x.count} | ${fmt(x.maxMs, 2)} | ${fmt(x.totalMs, 1)} | ${x.kind === "bigSyncFs" ? fmt(x.maxKb) : ""} | ${x.path ? `\`${x.path}\`` : ""} |`,
         );
       }
       out.push("");

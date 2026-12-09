@@ -5,8 +5,11 @@
 // approved plan open-source/github/pi-memory-budget/plans/2026-12-03-deterministic-freeze-checks.
 
 /**
- * The counted event classes. The first three are step 1, `identicalRewrites`
- * and `longLivedTimers` are step 3, and the pi-internal counters are step 4.
+ * The counted event classes. The first three are step 1, `syncNonRegularRead`
+ * came from the 2026-12-09 freeze (a sync read of pi's own terminal or of a
+ * FIFO with no writer — a call that need never return, so the size-based and
+ * block-based counters cannot see it), `identicalRewrites` and
+ * `longLivedTimers` are step 3, and the pi-internal counters are step 4.
  *
  * A count is stored under the counter's own key and, like every counter, only
  * once an event was attributed to it: a run that measured nothing carries the
@@ -21,6 +24,7 @@ export const FREEZE_COUNTERS = Object.freeze([
   "syncSpawn",
   "asyncSpawn",
   "bigSyncFs",
+  "syncNonRegularRead",
   "identicalRewrites",
   "longLivedTimers",
   "providerRegistrations",
@@ -58,6 +62,9 @@ const MAX_BLOCK_ITEMS = 50;
  * @property {number} maxMs
  * @property {number} totalMs
  * @property {number} maxKb
+ * @property {string | null} path first path the counter carried here (the
+ *   offending file for bigSyncFs and syncNonRegularRead)
+ * @property {string | null} target a non-regular read's target type
  * @typedef {object} BlockItem
  * @property {number} ms
  * @property {number | null} cpuMs
@@ -308,6 +315,10 @@ export function summarizeFreeze(events, opts = {}) {
         maxMs: 0,
         totalMs: 0,
         maxKb: 0,
+        // The first one is the evidence a reviewer needs; the count still
+        // covers every event at this site, so a later path cannot hide one.
+        path: e.path ?? null,
+        target: e.target ?? null,
       };
       sites.set(key, site);
     }
@@ -592,6 +603,8 @@ function medianCallSites(runs) {
         prev.site.maxMs = Math.max(prev.site.maxMs, s.maxMs);
         prev.site.totalMs = Math.max(prev.site.totalMs, s.totalMs);
         prev.site.maxKb = Math.max(prev.site.maxKb, s.maxKb);
+        prev.site.path ??= s.path ?? null;
+        prev.site.target ??= s.target ?? null;
       } else {
         out.set(key, { site: { ...s }, counts: [s.count] });
       }
