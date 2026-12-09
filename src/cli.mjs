@@ -80,6 +80,7 @@ export async function main(argv) {
           cwd: a.cwd,
           env: a.env,
           runs: a.runs,
+          warmup: a.warmup,
           window: undefined,
           steadySeconds: undefined,
           settleMax: undefined,
@@ -102,7 +103,11 @@ export async function main(argv) {
         // Two runs by default: a block no sync call spans is confirmed only
         // when it repeats (freeze.repeat, default 2), so one run could never
         // fail on one and would answer INCONCLUSIVE for any block at all.
-        { runs: 2 },
+        // One discarded candidate run per scenario before the measured ones: on a
+        // fresh checkout the first load of the extension graph pays jiti's cold
+        // transpile, which lands in the one signal the freeze run reads from
+        // wall time (blocks and the probe's calibration), once per machine.
+        { runs: 2, warmup: 1 },
       );
       fs.mkdirSync(o.fixturesDir, { recursive: true });
       const log = a.quiet
@@ -149,6 +154,7 @@ export async function main(argv) {
           profile: a.profile,
           profileDir: a.profileDir,
           runs: o.runs,
+          warmup: o.warmup,
           sessionMb: o.sessionMb,
           seed: o.seed,
           shape: o.shape,

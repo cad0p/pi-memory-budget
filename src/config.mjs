@@ -22,6 +22,8 @@ import { FREEZE_SCENARIOS, isFreezeScenario } from "./freeze-scenarios.mjs";
  *   two subcommands have different phases, and a hook written for the memory
  *   run's `fresh` must not silently run for the freeze run's `fresh`.
  * @property {number} [runs]
+ * @property {number} [warmup] discarded candidate runs before the measured ones
+ *   (default 1 for freeze, 0 for the memory run: see the README)
  * @property {number} [window]
  * @property {number} [steadySeconds]
  * @property {number} [settleMax]
@@ -49,6 +51,7 @@ const KNOWN = new Set([
   "setup",
   "freezeSetup",
   "runs",
+  "warmup",
   "window",
   "steadySeconds",
   "settleMax",
@@ -88,6 +91,15 @@ export function loadConfigFile(file) {
   }
   if (raw.gc !== undefined && typeof raw.gc !== "boolean")
     throw new UsageError(`${file}: "gc" must be a boolean`);
+  for (const k of ["runs", "warmup"]) {
+    const v = raw[k];
+    if (v === undefined) continue;
+    const min = k === "runs" ? 1 : 0;
+    if (!Number.isInteger(v) || v < min)
+      throw new UsageError(
+        `${file}: "${k}" must be an integer >= ${min}, got ${JSON.stringify(v)}`,
+      );
+  }
   return raw;
 }
 
@@ -100,6 +112,8 @@ export function loadConfigFile(file) {
  * @property {Record<string, string>} setup case -> command ("*" = every case)
  * @property {Record<string, string>} freezeSetup freeze scenario -> command ("*" = every scenario)
  * @property {number} runs
+ * @property {number} warmup discarded runs of the candidate config before the measured
+ *   ones (CLI > config > the subcommand's default: 1 for freeze, 0 for the memory run)
  * @property {number} window
  * @property {number} steadySeconds
  * @property {number} settleMax
@@ -128,7 +142,8 @@ export function loadConfigFile(file) {
  * against the file's directory.
  * @param {import("./args.mjs").RunOptions} cli
  * @param {string} tmpdir
- * @param {{ runs?: number }} [defaults] subcommand defaults, below a config value
+ * @param {{ runs?: number, warmup?: number }} [defaults] subcommand defaults, below a
+ *   config value
  * @returns {ResolvedOptions}
  */
 export function resolveOptions(cli, tmpdir, defaults = {}) {
@@ -208,6 +223,7 @@ export function resolveOptions(cli, tmpdir, defaults = {}) {
     setup,
     freezeSetup,
     runs: cli.runs ?? cfg.runs ?? defaults.runs ?? 3,
+    warmup: cli.warmup ?? cfg.warmup ?? defaults.warmup ?? 0,
     window: cli.window ?? cfg.window ?? 30,
     steadySeconds: cli.steadySeconds ?? cfg.steadySeconds ?? 10,
     settleMax: cli.settleMax ?? cfg.settleMax ?? 120,

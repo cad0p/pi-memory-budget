@@ -113,6 +113,17 @@ export function renderMarkdown(input) {
     `${piLine(meta)}, ${meta.platform}, ${meta.runs} run(s) per configuration (median), ${meta.windowSec}s minimum window, steady = median of the settled ${meta.steadySec}s (range < 5 MB in the measured metric, settle capped at ${meta.settleMaxSec}s). Deltas are candidate minus vanilla pi in the same job, over the pi pid plus every descendant. Values in MB.`,
     "",
   );
+  const warmup =
+    /** @type {{ count?: number, runs?: { durationMs: number, steadyMb: number | null }[] } | undefined} */ (
+      meta.warmup
+    );
+  if (warmup?.count) {
+    const runs = warmup.runs ?? [];
+    out.push(
+      `Warm-up: ${warmup.count} discarded candidate run(s) per case before the measured ones (${runs.length} run(s), ${(runs.reduce((a, r) => a + r.durationMs, 0) / 1000).toFixed(1)} s), never counted, never gated: the first load of a graph pays its cold work once per machine, and these numbers are the numbers after it.`,
+      "",
+    );
+  }
   const isolation =
     /** @type {{ skipped?: { flag: string, what: string }[], source?: string } | undefined} */ (
       meta.isolation

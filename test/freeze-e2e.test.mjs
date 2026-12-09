@@ -46,6 +46,10 @@ function runFreeze(args, env = {}) {
       "fresh",
       "--runs",
       "1",
+      // A warm-up is one more pi process per run and this suite starts dozens:
+      // the warm-up itself is proven by its own test below, at the CLI.
+      "--warmup",
+      "0",
       "--json",
       json,
       "--report",
@@ -89,6 +93,37 @@ function baseCounts(o) {
     bigSyncFs: o?.bigSyncFs ?? 0,
   };
 }
+
+test(
+  "the warm-up runs one discarded candidate process and is reported, not counted",
+  { skip, timeout: 600000 },
+  () => {
+    const started = Date.now();
+    const r = runFreeze(["--extension", fx("ext-sync.ts"), "--warmup", "1"]);
+    assert.equal(r.status, 0, `${r.stderr}\n${r.md}`);
+    const warmup = r.json.meta.warmup;
+    assert.equal(warmup.count, 1);
+    assert.deepEqual(warmup.configs, ["candidate"]);
+    assert.equal(warmup.runs.length, 1);
+    assert.equal(warmup.runs[0].scenario, "fresh");
+    assert.equal(warmup.runs[0].config, "candidate");
+    assert.ok(warmup.runs[0].durationMs > 0, "it took real time");
+    assert.ok(
+      warmup.runs[0].readyMs !== null,
+      "the discarded run reached the same first reply a measured run has to",
+    );
+    assert.equal(warmup.jitiFsCache, "false", "the runner's default");
+    // The warm-up is a process this repo started: it must not appear in the
+    // counts. One execSync in session_start is still exactly one.
+    assert.equal(ownerCounts(r.json, "fx-freeze").syncSpawn, 1);
+    assert.match(r.md, /Warm-up: 1 discarded candidate run\(s\) per scenario/);
+    assert.match(r.md, /jiti's file cache is OFF in this run/);
+    assert.ok(
+      Date.now() - started > 0,
+      "a real warm-up costs a real process (the assertion is the meta above)",
+    );
+  },
+);
 
 test(
   "a TypeScript extension calling execSync in session_start is counted as syncSpawn",
